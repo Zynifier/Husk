@@ -44,6 +44,9 @@ cd "$WK/Source/ThirdParty/ANGLE"
 # matters, supportsBCTextureCompression, sits behind @available, so the warning
 # is turned off rather than the target raised. Husk deploys to 15.5 (TrollStore
 # and Dopamine devices), and ANGLE is built to match.
+#
+# ENABLE_WEBGL_WEBGPU=NO: WebKit's newer WebGPU back end links a framework the
+# public SDK does not have; Husk draws through the Metal one.
 ALIASES="$GPU/angle-aliases.txt"
 
 angle_build () {
@@ -66,6 +69,7 @@ angle_build () {
         WEBCORE_LIBRARY_DIR="/usr/local/lib" NORMAL_UMBRELLA_FRAMEWORKS_DIR="" \
         CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
         WK_AVAILABILITY_OVERLAY_FLAGS="" WK_AVAILABILITY_OVERLAY_SWIFT_FLAGS="" \
+        ENABLE_WEBGL_WEBGPU=NO \
         IPHONEOS_DEPLOYMENT_TARGET="15.5" \
         ENABLE_WEBGL_WEBGPU=NO \
         OTHER_CFLAGS='$(inherited) -Wno-unguarded-availability-new' \
