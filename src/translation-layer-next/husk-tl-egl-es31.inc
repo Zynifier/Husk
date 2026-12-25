@@ -499,3 +499,105 @@ static void w_glGetProgramResourceiv(unsigned prog, unsigned iface, unsigned ind
 /* 3.1's indexed limits (compute work-group counts and sizes) are errors on the 3.0 context, which writes nothing: they read as zero. */
 static void (*r_glGetIntegeri_v)(unsigned, unsigned, int *);
 static void w_glGetIntegeri_v(unsigned p, unsigned i, int *d) { if (g_es31_shim && d) *d = 0; r_glGetIntegeri_v(p, i, d); }
+
+/*
+ * 3.1's separate vertex format and buffer binding (glVertexAttribFormat, glBindVertexBuffer...), the only way Unreal 4.27 gives
+ * its vertices: errors on the 3.0 context, whose draws then read a null client array. The state is kept here and becomes
+ * glVertexAttribPointer / glVertexAttribDivisor calls before the next draw.
+ * shortcut: one vertex array object per context, as Unreal has; key the state by VAO too for an engine that switches them.
+ */
+#define ES31_VA 16
+typedef struct {
+    EGLContext ctx;
+    struct { int size; unsigned type, rel, binding; bool norm, integer; } a[ES31_VA];
+    struct { unsigned buffer, divisor; long offset; int stride; } b[ES31_VA];
+    unsigned dirty;                                         /* attributes whose pointer is out of date */
+} es31_va;
+static es31_va *es31_va_get(void)
+{
+    static es31_va pool[8]; static _Thread_local es31_va *last;
+    EGLContext c = a_eglGetCurrentContext ? a_eglGetCurrentContext() : NULL;
+    if (!c) return NULL;
+    if (last && last->ctx == c) return last;
+    es31_va *v = NULL;
+    pthread_mutex_lock(&g_es31_mu);
+    for (int i = 0; i < 8 && !v; i++) {
+        if (pool[i].ctx && pool[i].ctx != c) continue;
+        v = &pool[i];
+        if (!v->ctx) { v->ctx = c; for (unsigned k = 0; k < ES31_VA; k++) { v->a[k].size = 4; v->a[k].type = 0x1406 /* GL_FLOAT */; v->a[k].binding = k; v->b[k].stride = 16; } }
+    }
+    pthread_mutex_unlock(&g_es31_mu);
+    return last = v;
+}
+static void es31_va_touch(es31_va *v, unsigned binding) { for (unsigned k = 0; k < ES31_VA; k++) if (v->a[k].binding == binding) v->dirty |= 1u << k; }
+
+static void (*r_glBindVertexBuffer)(unsigned, unsigned, long, int);
+static void w_glBindVertexBuffer(unsigned i, unsigned buffer, long offset, int stride)
+{
+    es31_va *v = g_es31_shim && i < ES31_VA ? es31_va_get() : NULL;
+    if (!v) { r_glBindVertexBuffer(i, buffer, offset, stride); return; }
+    v->b[i].buffer = buffer; v->b[i].offset = offset; v->b[i].stride = stride; es31_va_touch(v, i);
+}
+static void (*r_glVertexBindingDivisor)(unsigned, unsigned);
+static void w_glVertexBindingDivisor(unsigned i, unsigned divisor)
+{
+    es31_va *v = g_es31_shim && i < ES31_VA ? es31_va_get() : NULL;
+    if (!v) { r_glVertexBindingDivisor(i, divisor); return; }
+    v->b[i].divisor = divisor; es31_va_touch(v, i);
+}
+static void (*r_glVertexAttribBinding)(unsigned, unsigned);
+static void w_glVertexAttribBinding(unsigned a, unsigned binding)
+{
+    es31_va *v = g_es31_shim && a < ES31_VA && binding < ES31_VA ? es31_va_get() : NULL;
+    if (!v) { r_glVertexAttribBinding(a, binding); return; }
+    v->a[a].binding = binding; v->dirty |= 1u << a;
+}
+static bool es31_va_format(unsigned a, int size, unsigned type, bool norm, bool integer, unsigned rel)
+{
+    es31_va *v = g_es31_shim && a < ES31_VA ? es31_va_get() : NULL;
+    if (!v) return false;
+    v->a[a].size = size; v->a[a].type = type; v->a[a].norm = norm; v->a[a].integer = integer; v->a[a].rel = rel; v->dirty |= 1u << a;
+    return true;
+}
+static void (*r_glVertexAttribFormat)(unsigned, int, unsigned, unsigned, unsigned);
+static void w_glVertexAttribFormat(unsigned a, int size, unsigned type, unsigned norm, unsigned rel)
+{ if (!es31_va_format(a, size, type, norm & 0xff, false, rel)) r_glVertexAttribFormat(a, size, type, norm & 0xff, rel); }
+static void (*r_glVertexAttribIFormat)(unsigned, int, unsigned, unsigned);
+static void w_glVertexAttribIFormat(unsigned a, int size, unsigned type, unsigned rel)
+{ if (!es31_va_format(a, size, type, false, true, rel)) r_glVertexAttribIFormat(a, size, type, rel); }
+
+static void es31_va_flush(void)
+{
+    es31_va *v = g_es31_shim ? es31_va_get() : NULL;
+    if (!v || !v->dirty) return;
+    static void (*bind)(unsigned, unsigned), (*ptr)(unsigned, int, unsigned, unsigned, int, const void *),
+                (*iptr)(unsigned, int, unsigned, int, const void *), (*divisor)(unsigned, unsigned);
+    if (!divisor) {
+        bind = a_eglGetProcAddress("glBindBuffer"); ptr = a_eglGetProcAddress("glVertexAttribPointer");
+        iptr = a_eglGetProcAddress("glVertexAttribIPointer"); divisor = a_eglGetProcAddress("glVertexAttribDivisor");
+    }
+    int was = 0; a_glGetIntegerv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &was);
+    for (unsigned k = 0; k < ES31_VA; k++) {
+        if (!(v->dirty & (1u << k))) continue;
+        unsigned i = v->a[k].binding;
+        if (!v->b[i].buffer) continue;                      /* stays dirty until it has a buffer */
+        const void *at = (const void *)(v->b[i].offset + (long)v->a[k].rel);
+        bind(0x8892 /* GL_ARRAY_BUFFER */, v->b[i].buffer);
+        if (v->a[k].integer) iptr(k, v->a[k].size, v->a[k].type, v->b[i].stride, at);
+        else ptr(k, v->a[k].size, v->a[k].type, v->a[k].norm, v->b[i].stride, at);
+        /* a stride of 0 repeats one element for every vertex here, and means "packed" there: one element for all instances */
+        divisor(k, v->b[i].stride ? v->b[i].divisor : 0x7fffffff);
+        v->dirty &= ~(1u << k);
+    }
+    bind(0x8892, (unsigned)was);
+}
+/* Every draw goes out with the vertex state brought up to date. */
+#define ES31_DRAW(call) do { es31_va_flush(); call; } while (0)
+static void (*r_glDrawArrays)(unsigned, int, int);
+static void w_glDrawArrays(unsigned m, int f, int n) { ES31_DRAW(r_glDrawArrays(m, f, n)); }
+static void (*r_glDrawElements)(unsigned, int, unsigned, const void *);
+static void w_glDrawElements(unsigned m, int n, unsigned t, const void *p) { ES31_DRAW(r_glDrawElements(m, n, t, p)); }
+static void (*r_glDrawArraysInstanced)(unsigned, int, int, int);
+static void w_glDrawArraysInstanced(unsigned m, int f, int n, int c) { ES31_DRAW(r_glDrawArraysInstanced(m, f, n, c)); }
+static void (*r_glDrawElementsInstanced)(unsigned, int, unsigned, const void *, int);
+static void w_glDrawElementsInstanced(unsigned m, int n, unsigned t, const void *p, int c) { ES31_DRAW(r_glDrawElementsInstanced(m, n, t, p, c)); }
