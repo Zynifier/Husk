@@ -150,7 +150,7 @@ static int b_ALooper_pollAll(int timeout_ms, int *out_fd, int *out_events, void 
 /* ----------------------------------------------------------- choreographer */
 /*
  * AChoreographer: frame callbacks at the display's vsync, delivered on the thread that asked, through its looper. Flutter's engine
- * times its frames with it (API 29+). One clock thread ticks at 60 Hz and pokes every choreographer that has callbacks waiting; the
+ * times its frames with it (API 29+). One clock thread ticks at the screen's rate and pokes every choreographer that has callbacks waiting; the
  * owner thread's looper runs them with that tick's time, as Android's does.
  */
 #define VSYNC_NS 16666667ll
@@ -159,7 +159,7 @@ typedef struct tl_choreo { tl_looper *looper; int pipe[2]; pthread_mutex_t mu; c
 static __thread tl_choreo *t_choreo;
 static tl_choreo *g_choreos;
 static pthread_mutex_t g_choreo_mu = PTHREAD_MUTEX_INITIALIZER;
-static atomic_llong g_vsync_time;
+static atomic_llong g_vsync_time, g_vsync_ns = VSYNC_NS;                /* the period: 60 Hz unless the game asks for another (tl_set_refresh_rate) */
 
 static int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
 
@@ -168,7 +168,7 @@ typedef struct { int64_t frame_time, deadline, expected_present; } tl_choreo_fra
 static int64_t b_AChoreographerFrameCallbackData_getFrameTimeNanos(const tl_choreo_frame *d) { return d->frame_time; }
 static size_t b_AChoreographerFrameCallbackData_getFrameTimelinesLength(const tl_choreo_frame *d) { (void)d; return 1; }
 static size_t b_AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex(const tl_choreo_frame *d) { (void)d; return 0; }
-static int64_t b_AChoreographerFrameCallbackData_getFrameTimelineVsyncId(const tl_choreo_frame *d, size_t i) { (void)i; return d->frame_time / VSYNC_NS; }
+static int64_t b_AChoreographerFrameCallbackData_getFrameTimelineVsyncId(const tl_choreo_frame *d, size_t i) { (void)i; return d->frame_time / atomic_load(&g_vsync_ns); }
 static int64_t b_AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(const tl_choreo_frame *d, size_t i) { (void)i; return d->expected_present; }
 static int64_t b_AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(const tl_choreo_frame *d, size_t i) { (void)i; return d->deadline; }
 
@@ -190,7 +190,7 @@ static int choreo_run(int fd, int events, void *data)
     /* in the order they were posted */
     chcb *rev = NULL;
     while (due) { chcb *n = due->next; due->next = rev; rev = due; due = n; }
-    tl_choreo_frame fd_ = { now, now + VSYNC_NS - 2000000, now + 2 * VSYNC_NS };
+    int64_t ns = atomic_load(&g_vsync_ns); tl_choreo_frame fd_ = { now, now + ns - 2000000, now + 2 * ns };
     { static int tr = -1; if (tr < 0) tr = getenv("TL_CHOREO_TRACE") ? 1 : 0;
       if (tr) { int nd = 0; for (chcb *x = rev; x; x = x->next) nd++; tl_log_line("choreographer: deliver %d at vsync %lld (late %.2f ms)", nd, (long long)now, (mono_ns() - now) / 1e6); } }
     for (chcb *cb = rev; cb;) {
@@ -223,7 +223,7 @@ static void *choreo_clock(void *arg)
     }
     int64_t next = mono_ns();
     for (;;) {
-        next += VSYNC_NS;
+        next += atomic_load(&g_vsync_ns);
         int64_t now = mono_ns();
         if (next > now) { struct timespec ts = { 0, (long)(next - now) }; nanosleep(&ts, NULL); } else next = now;
         atomic_store(&g_vsync_time, next);
@@ -277,12 +277,24 @@ static void b_AChoreographer_postFrameCallbackDelayed(tl_choreo *c, void *fn, vo
 static void b_AChoreographer_postFrameCallback64(tl_choreo *c, void *fn, void *data) { choreo_post(c, 1, fn, data, 0); }
 static void b_AChoreographer_postFrameCallbackDelayed64(tl_choreo *c, void *fn, void *data, uint32_t ms) { choreo_post(c, 1, fn, data, ms); }
 static void b_AChoreographer_postVsyncCallback(tl_choreo *c, void *fn, void *data) { choreo_post(c, 2, fn, data, 0); }
-/* The refresh rate never changes: a callback is told 60 Hz once, when it registers. */
 static void b_AChoreographer_registerRefreshRateCallback(tl_choreo *c, void *fn, void *data)
 {
     if (!c || !fn) return;
     c->rate_fn = fn; c->rate_data = data;
-    ((void (*)(int64_t, void *))fn)(VSYNC_NS, data);
+    ((void (*)(int64_t, void *))fn)(atomic_load(&g_vsync_ns), data);
+}
+/* The rate a game puts the screen at, as far as this one goes. Each callback is told on its own thread, as on Android. */
+static void choreo_rate(int64_t t, void *c) { (void)t; tl_choreo *h = c; if (h->rate_fn) ((void (*)(int64_t, void *))h->rate_fn)(atomic_load(&g_vsync_ns), h->rate_data); }
+int tl_screen_max_hz(void);
+float tl_refresh_rate(void) { return (float)(1e9 / atomic_load(&g_vsync_ns)); }
+void tl_set_refresh_rate(int hz)
+{
+    int max = tl_screen_max_hz(); if (hz > max) hz = max;
+    int64_t ns = hz < 30 ? VSYNC_NS : 1000000000ll / hz;
+    if (atomic_exchange(&g_vsync_ns, ns) == ns) return;
+    pthread_mutex_lock(&g_choreo_mu);
+    for (tl_choreo *c = g_choreos; c; c = c->next) if (c->rate_fn) choreo_post(c, 1, (void *)choreo_rate, c, 0);
+    pthread_mutex_unlock(&g_choreo_mu);
 }
 static void b_AChoreographer_unregisterRefreshRateCallback(tl_choreo *c, void *fn, void *data) { (void)fn; (void)data; if (c) c->rate_fn = NULL; }
 

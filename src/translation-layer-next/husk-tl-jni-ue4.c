@@ -186,6 +186,19 @@ static void battery_event(int b)
 }
 static void BR_start(tl_jcall *c) { (void)c; battery_event(tl_battery(battery_event)); }
 
+/* The engine is up. Fortnite offers a phone the frame rates its own list has tried there, and those of 45, 90 and 120 only through Swappy:
+ * every one is offered, whatever the phone can do, and the screen goes as fast as it can. */
+void tl_set_refresh_rate(int hz);
+static void GA_dismissSplash(tl_jcall *c)
+{
+    (void)c;
+    static const char *const cmd[] = { "a.UseSwappyForFramePacing 1", "Fort.Mobile.MaxAllowedFrameRate 120" };
+    tl_lib *lib = strcmp(U.pkg, "com.epicgames.fortnite") ? NULL : tl_ld_find_lib("libUE4.so");
+    void (*fn)(void *, void *, void *) = lib ? (void (*)(void *, void *, void *))tl_ld_sym(lib, "Java_com_epicgames_ue4_GameActivity_nativeConsoleCommand") : NULL;
+    if (fn) tl_set_refresh_rate(120);
+    for (size_t i = 0; fn && i < sizeof(cmd) / sizeof(*cmd); i++) fn(tl_jni_env(), U.activity, tl_jni_new_string(cmd[i]));
+}
+
 /* com.epicgames.mobile.eossdk.EOSSDK: the statics Epic Online Services' native library calls while it starts */
 #define EOS "com/epicgames/mobile/eossdk/EOSSDK"
 static void EOS_void(tl_jcall *c) { (void)c; }
@@ -217,7 +230,8 @@ static void GA_fontDir(tl_jcall *c) { c->ret = vl(tl_jni_new_string("/system/fon
 const char *tl_hle_android_id(void);
 static void GA_androidId(tl_jcall *c) { c->ret = vl(tl_jni_new_string(tl_hle_android_id())); }
 static void GA_refresh(tl_jcall *c) { c->ret = vi(60); }
-static void GA_refreshRates(tl_jcall *c) { jobj *a = tl_jni_new_prim_array('I', 1); ((int *)a->arr.data)[0] = 60; c->ret = vl(a); }
+/* the rates a game may offer; a screen that is slower shows what it can */
+static void GA_refreshRates(tl_jcall *c) { jobj *a = tl_jni_new_prim_array('I', 3); memcpy(a->arr.data, (int[]){ 60, 90, 120 }, 12); c->ret = vl(a); }
 static void GA_orientation(tl_jcall *c) { c->ret = vi(1); }                    /* landscape */
 static void GA_netType(tl_jcall *c) { c->ret = vi(4); }                        /* ENetworkConnectionType: Wi-Fi (1 is no connection) */
 static void GA_netTime(tl_jcall *c) { c->ret = vj(0); }
@@ -243,6 +257,7 @@ static const tl_jhle k_hle[] = {
     M_(CLS, "Get", "()Lcom/epicgames/ue4/GameActivity;", GA_get),
     M_(CLS, "AndroidThunkJava_ForceQuit", "()V", GA_forceQuit),
     M_(CLS, "AndroidThunkJava_InitHMDs", "()V", GA_initHMDs),
+    M_(CLS, "AndroidThunkJava_DismissSplashScreen", "()V", GA_dismissSplash),
     M_(CLS, "AndroidThunkJava_StartAuthSession", "(Ljava/lang/String;)V", GA_startAuth),
     M_(BATTERY, "startReceiver", "(Landroid/app/Activity;)V", BR_start),
     M_("android/app/ActivityThread", "currentActivityThread", "()Landroid/app/ActivityThread;", AT_current),

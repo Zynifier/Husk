@@ -248,7 +248,8 @@ static void fill_metrics(jobj *m)
 }
 static void Display_getMetrics(tl_jcall *c) { fill_metrics(c->args[0].l); }
 static void Display_getRotation(tl_jcall *c) { c->ret = vi(0); }
-static void Display_getRefreshRate(tl_jcall *c) { c->ret = vf(60.f); }
+float tl_refresh_rate(void);
+static void Display_getRefreshRate(tl_jcall *c) { c->ret = vf(tl_refresh_rate()); }
 static void Display_getDisplayId(tl_jcall *c) { c->ret = vi(0); }
 static void Display_getWidth(tl_jcall *c) { c->ret = vi(H.width); }
 static void Display_getHeight(tl_jcall *c) { c->ret = vi(H.height); }
@@ -269,7 +270,7 @@ static void Display_getSupportedModes(tl_jcall *c)
 static void WindowManager_getDefaultDisplay(tl_jcall *c) { c->ret = vl(H.display); }
 static void Mode_getPhysicalWidth(tl_jcall *c) { c->ret = vi(H.width); }
 static void Mode_getPhysicalHeight(tl_jcall *c) { c->ret = vi(H.height); }
-static void Mode_getRefreshRate(tl_jcall *c) { c->ret = vf(60.f); }
+static void Mode_getRefreshRate(tl_jcall *c) { c->ret = vf(tl_refresh_rate()); }
 static void Display_isWideColorGamut(tl_jcall *c) { c->ret = vz(0); }
 static void Display_isHdr(tl_jcall *c) { c->ret = vz(0); }
 /* When vsync reaches the app and the compositor, as a 60 Hz phone has it: a 1 ms app offset, a deadline 5 ms short of the period.

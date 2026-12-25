@@ -199,6 +199,15 @@ int tl_battery(void (*changed)(int))
 #endif
     return atomic_load(&g_battery);
 }
+int tl_screen_max_hz(void);
+int tl_screen_max_hz(void)
+{
+#if TARGET_OS_IOS
+    return (int)UIScreen.mainScreen.maximumFramesPerSecond;
+#else
+    return 120;
+#endif
+}
 NAT(N_battery)
 {
     (void)self; (void)a;
