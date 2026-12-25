@@ -16,6 +16,7 @@ static struct { pthread_mutex_t mu; void *queue; Method texture, queue_m; IMP ne
 static __thread struct { bool on; void *tex; } t_copy;                /* the texture ANGLE makes while this thread is in glTexStorage */
 
 static void *cp_send(void *o, const char *sel) { return ((void *(*)(void *, SEL))objc_msgSend)(o, sel_registerName(sel)); }
+#include "husk-tl-egl-async.inc"
 static void *cp_new_texture(void *dev, SEL sel, void *desc)
 {
     void *t = ((void *(*)(void *, SEL, void *))g_copy.new_texture)(dev, sel, desc);
@@ -41,6 +42,7 @@ static void copy_starting(bool on)
             g_copy.new_texture = method_getImplementation(g_copy.texture); g_copy.new_queue = method_getImplementation(g_copy.queue_m);
             method_setImplementation(g_copy.texture, (IMP)cp_new_texture); method_setImplementation(g_copy.queue_m, (IMP)cp_new_queue);
         }
+        if (g_es31_shim) as_install(c);
         cp_send(dev, "release");
     }
     t_copy.on = on;

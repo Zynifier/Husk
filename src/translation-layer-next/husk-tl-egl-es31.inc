@@ -1092,6 +1092,21 @@ static void w_glDispatchCompute(unsigned x, unsigned y, unsigned z)
     C.off(0x8C89); bindfb(0x8CA9, (unsigned)fb);
 }
 
+static __thread int t_late = -1;                                      /* husk-tl-egl-async.inc: -1 wait for Metal; 0 in a draw that need not; 1 it was refused */
+/* After a refused draw: whether to leave it out. Only see-through draws tested against the scene's depth are: they come back every
+ * frame, where something drawn just once (a captured sky, a shadow kept for later) would be missing for good. */
+static bool es31_late(void)
+{
+    static unsigned char (*on)(unsigned); if (!on) on = a_eglGetProcAddress("glIsEnabled");
+    es31_va *v = es31_va_get();
+    t_late = -1;
+    for (int i = 0; i < 16 && a_glGetError(); i++) {}
+    r_glUseProgram(0); r_glUseProgram(v->prog);                       /* or ANGLE takes the pipeline of the draw before for this one's */
+    if (!on(0x0BE2 /* GL_BLEND */) || !on(0x0B71 /* GL_DEPTH_TEST */)) return false;
+    if (v->prog < ES31_PROGS) atomic_fetch_and(&g_es31_in[v->prog], ~(1ull << 62));       /* its first draw is still to come */
+    return true;
+}
+static bool es31_may_be_late(void) { es31_va *v = g_es31_shim ? es31_va_get() : NULL; return v && v->prog; }
 /*
  * The scene's depth as it is now, for programs that read it: Metal cannot read the depth a pass is drawing to, so it is copied, once until
  * something is drawn into it again (Unreal draws all that is solid first).
@@ -1147,9 +1162,12 @@ static void es31_depth(void)
 static void (*r_glBindFramebuffer)(unsigned, unsigned);
 static void w_glBindFramebuffer(unsigned t, unsigned f) { es31_va *v = g_es31_shim ? es31_va_get() : NULL; if (v) v->depth_fresh = false; r_glBindFramebuffer(t, f); }
 #define ES31_DRAW(name, count, call) do { \
-    es31_va_flush(); es31_depth(); bool c_ = es31_check(); \
+    es31_va_flush(); es31_depth(); bool c_ = es31_check(), left_out_ = false; \
+    t_late = es31_may_be_late() ? 0 : -1; \
     call; \
-    if (c_) es31_checked(name, count); \
+    if (t_late == 1 && !(left_out_ = es31_late())) call; \
+    t_late = -1; \
+    if (c_ && !left_out_) es31_checked(name, count); \
 } while (0)
 static void (*r_glDrawArrays)(unsigned, int, int);
 static void w_glDrawArrays(unsigned m, int f, int n) { ES31_DRAW("glDrawArrays", n, r_glDrawArrays(m, f, n)); }
