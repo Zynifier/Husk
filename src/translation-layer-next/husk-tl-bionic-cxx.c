@@ -129,6 +129,10 @@ static int b_getrlimit(int res, uint64_t *out)
     struct rlimit rl; int d = rlimit_to_darwin(res);
     if (d < 0) { tl_set_guest_errno(22); return -1; }
     TL_ERRNO_BEGIN(); int r = getrlimit(d, &rl); TL_ERRNO_END();
+    if (r == 0 && d == RLIMIT_NOFILE) {      /* never unlimited on Android; libwebsockets sizes a table by it. The same as sysconf's */
+        if (rl.rlim_cur > 32768) rl.rlim_cur = 32768;
+        if (rl.rlim_max > 32768) rl.rlim_max = 32768;
+    }
     if (r == 0) { out[0] = rl.rlim_cur == RLIM_INFINITY ? ~0ull : rl.rlim_cur; out[1] = rl.rlim_max == RLIM_INFINITY ? ~0ull : rl.rlim_max; }
     return r;
 }
