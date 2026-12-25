@@ -132,7 +132,8 @@ static EGLDisplay w_eglGetDisplay(void *native)
 }
 
 #define PASS_BOOL(name, params, args) static EGLBoolean w_##name params { return a_##name args; }
-PASS_BOOL(eglInitialize, (EGLDisplay d, EGLint *a, EGLint *b), (d, a, b))
+static void copy_starting(bool on);
+static EGLBoolean w_eglInitialize(EGLDisplay d, EGLint *a, EGLint *b) { copy_starting(true); EGLBoolean r = a_eglInitialize(d, a, b); copy_starting(false); return r; }
 /* eglTerminate of the display everything here shares (the app's GL, Husk's own render thread): Android's counts initializations and
  * tears down at the last; here Husk holds one for as long as it runs, so a library terminating its own use (Castle's GPU probe in X)
  * leaves the display, and everyone else's surfaces, standing */
@@ -531,6 +532,7 @@ static bool ext_hidden(const char *name, size_t n)
 }
 
 #include "husk-tl-egl-es31.inc"
+#include "husk-tl-egl-copy.inc"
 
 static const char *g_gpu_name;
 void tl_egl_gpu_name(const char *name) { g_gpu_name = name; }
@@ -553,7 +555,7 @@ static const unsigned char *w_glGetString(unsigned name)
     if (source != s) {
         free(filtered);
         size_t len = strlen((const char *)s);
-        filtered = malloc(len + 64);
+        filtered = malloc(len + 96);
         size_t k = 0;
         for (const char *p = (const char *)s; *p;) {
             const char *e = strchr(p, ' ');
@@ -563,6 +565,7 @@ static const unsigned char *w_glGetString(unsigned name)
         }
         /* The engines that need ES 3.1 buffer textures check for the extension before asking for its entry points. */
         if (g_es31_shim) { k += (size_t)snprintf(filtered + k, 62, "%sGL_EXT_texture_buffer", k ? " " : ""); }
+        if (g_copy.queue) k += (size_t)snprintf(filtered + k, 32, "%sGL_EXT_copy_image", k ? " " : "");
         filtered[k] = 0;
         source = s;
     }
@@ -635,6 +638,7 @@ static EGLBoolean w_eglDestroySync(EGLDisplay d, void *s) { return s ? r_eglDest
 #define ADAPT(name) { #name, (void *)w_##name, (void **)&r_##name }
 static const struct { const char *name; void *wrap; void **real; } k_adapt[] = {
     ADAPT(glBlitFramebuffer), ADAPT(glTexSubImage3D), ADAPT(glCompressedTexSubImage3D), ADAPT(glCopyImageSubData),
+    ADAPT(glTexStorage2D), ADAPT(glTexStorage3D), ADAPT(glDeleteTextures),
     ADAPT(glColorMask), ADAPT(glDepthMask), ADAPT(glVertexAttribPointer), ADAPT(glUniformMatrix2fv),
     ADAPT(glUniformMatrix3fv), ADAPT(glUniformMatrix4fv), ADAPT(glSampleCoverage), ADAPT(glGetString), ADAPT(glGetStringi), ADAPT(glCompileShader), ADAPT(glShaderSource), ADAPT(glAttachShader), ADAPT(glLinkProgram), ADAPT(glUseProgram), ADAPT(glProgramBinary), ADAPT(glGetIntegerv), ADAPT(glBindBufferBase), ADAPT(glBindBuffer), ADAPT(glBufferData), ADAPT(glBufferSubData), ADAPT(glBindBufferRange),
     ADAPT(glGetProgramInterfaceiv), ADAPT(glGetProgramResourceIndex), ADAPT(glGetProgramResourceName), ADAPT(glGetProgramResourceiv), ADAPT(glGetIntegeri_v),
@@ -809,6 +813,7 @@ static void *egl_resolve(const char *name)
     }
     for (size_t i = 0; i < sizeof(k_egl) / sizeof(k_egl[0]); i++) if (!strcmp(k_egl[i].name, name)) return k_egl[i].fn;
     if (!E.ready || !a_eglGetProcAddress) return NULL;
+    if (g_copy.queue && !strncmp(name, "glCopyImageSubData", 18)) { r_glCopyImageSubData = copy_image; return (void *)w_glCopyImageSubData; }   /* ANGLE hands one out that only raises an error */
     void *real = a_eglGetProcAddress(name);
     if (!real && E.gles) {
         /* dlsym on the handle also searches what ANGLE links against, and on a Mac that is the system's desktop OpenGL:
