@@ -280,6 +280,7 @@ static void w_glAttachShader(unsigned prog, unsigned sh)
     pthread_mutex_unlock(&g_es31_mu);
 }
 
+static void es31_prog_changed(unsigned prog);
 static void (*r_glLinkProgram)(unsigned);
 static void w_glLinkProgram(unsigned prog)
 {
@@ -299,6 +300,7 @@ static void w_glLinkProgram(unsigned prog)
             source(fs, 1, &empty, NULL); compile(fs); attach(prog, fs); del(fs);   /* goes with the program */
         }
     }
+    es31_prog_changed(prog);
     r_glLinkProgram(prog);
     if (!g_es31_shim || !a_eglGetProcAddress) return;
     static int (*getloc)(unsigned, const char *); static unsigned (*getblk)(unsigned, const char *);
@@ -567,6 +569,31 @@ static void (*r_glGetIntegeri_v)(unsigned, unsigned, int *);
 static void w_glGetIntegeri_v(unsigned p, unsigned i, int *d) { if (g_es31_shim && d) *d = 0; r_glGetIntegeri_v(p, i, d); }
 
 /*
+ * What each program's vertex inputs are: bits 0-15 used, 16-31 whole numbers, 32-47 signed ones, bit 62 drawn with, 63 known. Unreal gives a mesh without a
+ * second set of bones a colour in place of its indices: Android's drivers take the bits as they are, Metal refuses the draw and the character is
+ * not there. es31_va_flush gives each input the kind the program reads.
+ */
+#define ES31_PROGS 65536
+static _Atomic uint64_t g_es31_in[ES31_PROGS];
+static void es31_prog_changed(unsigned prog) { if (prog < ES31_PROGS) g_es31_in[prog] = 0; }
+static uint64_t es31_prog_inputs(unsigned prog)
+{
+    uint64_t in = prog < ES31_PROGS ? g_es31_in[prog] : 0;
+    if (in || !prog || !es31_q()) return in;
+    int n = 0; Q.progiv(prog, 0x8B89 /* GL_ACTIVE_ATTRIBUTES */, &n);
+    for (int i = 0; i < n; i++) {
+        char nm[256] = ""; int len = 0, size = 0; unsigned t = 0; Q.active_attrib(prog, (unsigned)i, sizeof(nm), &len, &size, &t, nm);
+        int at = Q.attrib_loc(prog, nm);
+        if (at < 0 || at > 15) continue;
+        bool is = t == 0x1404 || (t >= 0x8B53 && t <= 0x8B55), un = t == 0x1405 || (t >= 0x8DC6 && t <= 0x8DC8);
+        in |= 1ull << at | (uint64_t)(is || un) << (at + 16) | (uint64_t)is << (at + 32);
+    }
+    in |= 1ull << 63;
+    if (prog < ES31_PROGS) g_es31_in[prog] = in;
+    return in;
+}
+
+/*
  * 3.1's separate vertex format and buffer binding (glVertexAttribFormat, glBindVertexBuffer...), the only way Unreal 4.27 gives
  * its vertices: errors on the 3.0 context, whose draws then read a null client array. The state is kept here and becomes
  * glVertexAttribPointer / glVertexAttribDivisor calls before the next draw.
@@ -578,6 +605,7 @@ typedef struct {
     struct { int size; unsigned type, rel, binding; bool norm, integer; } a[ES31_VA];
     struct { unsigned buffer, divisor; long offset; int stride; } b[ES31_VA];
     unsigned dirty;                                         /* attributes whose pointer is out of date */
+    uint64_t in; uint8_t as[ES31_VA]; unsigned prog;        /* the program and its inputs, the kind each was last given as */
     unsigned unit, tb[32], sampler[32], tb_units;           /* the active unit; each unit's buffer texture and sampler object; the units that have one */
 } es31_va;
 static es31_va *es31_va_get(void)
@@ -597,6 +625,30 @@ static es31_va *es31_va_get(void)
     return last = v;
 }
 static void es31_va_touch(es31_va *v, unsigned binding) { for (unsigned k = 0; k < ES31_VA; k++) if (v->a[k].binding == binding) v->dirty |= 1u << k; }
+
+/* The type to give attribute `k` as: 0 as the game said, else one the program can read (es31_prog_inputs). */
+static unsigned es31_va_kind(const es31_va *v, unsigned k)
+{
+    if (!(v->in >> k & 1)) return 0;
+    unsigned t = v->a[k].type; bool whole = v->in >> (k + 16) & 1, is = v->in >> (k + 32) & 1;
+    if (!whole) return v->a[k].integer ? 0x1406 : 0;        /* numbers read as floats: any type will do */
+    if (t < 0x1400 || t > 0x1406) return v->a[k].integer ? 0 : 0x1401;
+    unsigned want = t == 0x1406 /* GL_FLOAT */ ? (is ? 0x1404 : 0x1405) : is ? t & ~1u : t | 1u;
+    return v->a[k].integer && want == t ? 0 : want;
+}
+static void (*r_glUseProgram)(unsigned);
+static void w_glUseProgram(unsigned prog)
+{
+    r_glUseProgram(prog);
+    es31_va *v = g_es31_shim ? es31_va_get() : NULL;
+    if (!v) return;
+    uint64_t in = es31_prog_inputs(prog); v->prog = prog;
+    if (in == v->in) return;
+    v->in = in;
+    for (unsigned k = 0; k < ES31_VA; k++) if (v->as[k] != (es31_va_kind(v, k) & 0xff)) v->dirty |= 1u << k;
+}
+static void (*r_glProgramBinary)(unsigned, unsigned, const void *, int);
+static void w_glProgramBinary(unsigned prog, unsigned fmt, const void *p, int n) { es31_prog_changed(prog); r_glProgramBinary(prog, fmt, p, n); }
 
 static void (*r_glBindVertexBuffer)(unsigned, unsigned, long, int);
 static void w_glBindVertexBuffer(unsigned i, unsigned buffer, long offset, int stride)
@@ -762,7 +814,14 @@ static void es31_va_flush(void)
         if (!v->b[i].buffer) continue;                      /* stays dirty until it has a buffer */
         const void *at = (const void *)(v->b[i].offset + (long)v->a[k].rel);
         bind(0x8892 /* GL_ARRAY_BUFFER */, v->b[i].buffer);
-        if (v->a[k].integer) iptr(k, v->a[k].size, v->a[k].type, v->b[i].stride, at);
+        unsigned as = es31_va_kind(v, k); v->as[k] = (uint8_t)as;
+        if (as) {
+            static atomic_int said;
+            if (said < 8 && said++ < 8) tl_log_line("es31: vertex input %u given as type 0x%x (whole %d, stride %d), read as 0x%x", k, v->a[k].type, v->a[k].integer, v->b[i].stride, as);
+            int size = v->a[k].size > 4 ? 4 : v->a[k].size;
+            if (as == 0x1406) ptr(k, size, v->a[k].type, 0, v->b[i].stride, at); else iptr(k, size, as, v->b[i].stride, at);
+        }
+        else if (v->a[k].integer) iptr(k, v->a[k].size, v->a[k].type, v->b[i].stride, at);
         else ptr(k, v->a[k].size, v->a[k].type, v->a[k].norm, v->b[i].stride, at);
         /* a stride of 0 repeats one element for every vertex here, and means "packed" there: one element for all instances */
         divisor(k, v->b[i].stride ? v->b[i].divisor : 0x7fffffff);
@@ -770,13 +829,40 @@ static void es31_va_flush(void)
     }
     bind(0x8892, (unsigned)was);
 }
-/* Every draw goes out with the vertex state brought up to date. */
-#define ES31_DRAW(call) do { es31_va_flush(); call; } while (0)
+static unsigned a_glGetError(void) { static unsigned (*get)(void); if (!get) get = a_eglGetProcAddress("glGetError"); return get(); }
+/* What a program reads, as text: input, size x type, whole, buffer + stride. */
+static void es31_inputs(es31_va *v, char *s, size_t cap)
+{
+    size_t o = 0; s[0] = 0;
+    for (unsigned k = 0; k < ES31_VA; k++) if (v->in >> k & 1 && o + 48 < cap)
+        o += (size_t)snprintf(s + o, cap - o, " %u:%dx%x%s/%u+%d@%ld", k, v->a[k].size, v->a[k].type, v->a[k].integer ? "i" : "", v->b[v->a[k].binding].buffer, v->b[v->a[k].binding].stride, v->b[v->a[k].binding].offset + (long)v->a[k].rel);
+}
+/* A program's first draw is checked: one the driver refuses is otherwise just something missing from the picture. */
+static bool es31_check(void)
+{
+    es31_va *v = g_es31_shim ? es31_va_get() : NULL;
+    if (!v || !v->prog || v->prog >= ES31_PROGS || (atomic_fetch_or(&g_es31_in[v->prog], 1ull << 62) >> 62 & 1)) return false;
+    for (int i = 0; i < 16 && a_glGetError(); i++) {}
+    return true;
+}
+static void es31_checked(const char *what, int count)
+{
+    es31_va *v = es31_va_get(); unsigned e = a_glGetError(); static atomic_int said;
+    if (!e || said++ >= 20) return;
+    char s[900]; es31_inputs(v, s, sizeof(s));
+    tl_log_line("es31: a draw was refused: %s of %d, program %u, error 0x%x, inputs%s", what, count, v->prog, e, s);
+}
+
+#define ES31_DRAW(name, count, call) do { \
+    es31_va_flush(); bool c_ = es31_check(); \
+    call; \
+    if (c_) es31_checked(name, count); \
+} while (0)
 static void (*r_glDrawArrays)(unsigned, int, int);
-static void w_glDrawArrays(unsigned m, int f, int n) { ES31_DRAW(r_glDrawArrays(m, f, n)); }
+static void w_glDrawArrays(unsigned m, int f, int n) { ES31_DRAW("glDrawArrays", n, r_glDrawArrays(m, f, n)); }
 static void (*r_glDrawElements)(unsigned, int, unsigned, const void *);
-static void w_glDrawElements(unsigned m, int n, unsigned t, const void *p) { ES31_DRAW(r_glDrawElements(m, n, t, p)); }
+static void w_glDrawElements(unsigned m, int n, unsigned t, const void *p) { ES31_DRAW("glDrawElements", n, r_glDrawElements(m, n, t, p)); }
 static void (*r_glDrawArraysInstanced)(unsigned, int, int, int);
-static void w_glDrawArraysInstanced(unsigned m, int f, int n, int c) { ES31_DRAW(r_glDrawArraysInstanced(m, f, n, c)); }
+static void w_glDrawArraysInstanced(unsigned m, int f, int n, int c) { ES31_DRAW("glDrawArraysInstanced", n, r_glDrawArraysInstanced(m, f, n, c)); }
 static void (*r_glDrawElementsInstanced)(unsigned, int, unsigned, const void *, int);
-static void w_glDrawElementsInstanced(unsigned m, int n, unsigned t, const void *p, int c) { ES31_DRAW(r_glDrawElementsInstanced(m, n, t, p, c)); }
+static void w_glDrawElementsInstanced(unsigned m, int n, unsigned t, const void *p, int c) { ES31_DRAW("glDrawElementsInstanced", n, r_glDrawElementsInstanced(m, n, t, p, c)); }
