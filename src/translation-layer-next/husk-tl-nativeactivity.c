@@ -324,7 +324,6 @@ bool tl_na_start(const tl_ga_config *cfg)
     N.generic = !tl_ld_has_lib("libUE4.so");
     if (!N.generic) {
         tl_egl_es31_shim(true);
-        tl_egl_offscreen_windows(!getenv("TL_UE4_NO_VULKAN") && (getenv("TL_UE4_FORCE_VULKAN") || tl_vk_available()));
     }
     if (cfg->angle_egl && !tl_egl_init(cfg->angle_egl, cfg->angle_gles, cfg->frame_dir, cfg->frame_every)) return false;
     tl_jni_init();

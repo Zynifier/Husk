@@ -792,7 +792,7 @@ static void b_ANativeActivity_flags(void *a, uint32_t add, uint32_t remove) { (v
 static void b_ANativeActivity_input(void *a, uint32_t flags) { (void)a; (void)flags; }
 
 
-typedef struct tl_nwindow { atomic_int refs; int width, height, format; void *layer; jobj *texture; void *bits; } tl_nwindow;
+typedef struct tl_nwindow { atomic_int refs; int width, height, format; void *layer; jobj *texture; void *bits; int buf_w, buf_h; } tl_nwindow;
 static tl_nwindow g_window = { 1, 1080, 2400, 1, NULL, NULL, NULL };
 
 void tl_nwindow_configure(int w, int h, void *layer) { g_window.width = w; g_window.height = h; g_window.layer = layer; }
@@ -801,6 +801,9 @@ void *tl_nwindow_get(void) { atomic_fetch_add(&g_window.refs, 1); return &g_wind
 void *tl_nwindow_native(void *window) { return window ? ((tl_nwindow *)window)->layer : NULL; }
 int tl_nwindow_width(void *window) { return window ? ((tl_nwindow *)window)->width : 0; }
 int tl_nwindow_height(void *window) { return window ? ((tl_nwindow *)window)->height : 0; }
+/* The size of the buffers a window is drawn in: its own, or the one the app asked for, which the system scales to the window. */
+int tl_nwindow_buffer_width(void *window) { tl_nwindow *w = window; return w && w->buf_w ? w->buf_w : tl_nwindow_width(w); }
+int tl_nwindow_buffer_height(void *window) { tl_nwindow *w = window; return w && w->buf_h ? w->buf_h : tl_nwindow_height(w); }
 /* A window on a TextureView's SurfaceTexture (a Surface made on one): drawn off-screen, each frame handed to the texture. */
 void *tl_nwindow_texture(void *window) { return window ? ((tl_nwindow *)window)->texture : NULL; }
 /* rgba (w x h, top row first unless flip) to the texture's next frame */
@@ -865,7 +868,8 @@ static int b_ANativeWindow_getFormat(tl_nwindow *w) { return w ? w->format : 0; 
 static int b_ANativeWindow_setBuffersGeometry(tl_nwindow *w, int width, int height, int format)
 {
     (void)format;
-    if (w && w != &g_window && width > 0 && height > 0 && (width != w->width || height != w->height)) { w->width = width; w->height = height; free(w->bits); w->bits = NULL; }
+    if (w == &g_window) { bool set = width > 0 && height > 0; w->buf_w = set ? width : 0; w->buf_h = set ? height : 0; }     /* 0, 0: the window's own size again */
+    else if (w && width > 0 && height > 0 && (width != w->width || height != w->height)) { w->width = width; w->height = height; free(w->bits); w->bits = NULL; }
     return 0;
 }
 static void *b_ANativeWindow_toSurface(void *env, void *w) { (void)env; (void)w; return NULL; }

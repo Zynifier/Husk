@@ -19,6 +19,9 @@ int tl_nwindow_width(void *window);
 void *tl_nwindow_texture(void *window);
 void tl_nwindow_post(void *window, const void *rgba, int w, int h, bool flip);
 int tl_nwindow_height(void *window);
+int tl_nwindow_buffer_width(void *window);
+int tl_nwindow_buffer_height(void *window);
+void *tl_layer_for_buffers(void *window_layer, int w, int h, bool scaled);     /* husk-tl-vulkan.m */
 
 typedef void *EGLDisplay, *EGLSurface, *EGLContext, *EGLConfig, *EGLNativeWindowType;
 typedef int32_t EGLint;
@@ -329,7 +332,7 @@ static EGLSurface w_eglCreateWindowSurface(EGLDisplay d, EGLConfig cfg, void *wi
         return s;
     }
     if (E.frame_dir[0] || g_offscreen_windows) {
-        EGLint pb[] = { EGL_WIDTH, tl_nwindow_width(win), EGL_HEIGHT, tl_nwindow_height(win), EGL_NONE };
+        EGLint pb[] = { EGL_WIDTH, tl_nwindow_buffer_width(win), EGL_HEIGHT, tl_nwindow_buffer_height(win), EGL_NONE };
         EGLSurface s = a_eglCreatePbufferSurface(d, cfg, pb);
         if (!s) {
             /* the config the game chose may draw only to windows: the closest one that also makes buffers */
@@ -342,9 +345,10 @@ static EGLSurface w_eglCreateWindowSurface(EGLDisplay d, EGLConfig cfg, void *wi
         tl_log_line("egl: window %dx%d -> off-screen surface %p", pb[1], pb[3], s);
         return s;
     }
-    void *layer = tl_nwindow_native(win);
+    int bw = tl_nwindow_buffer_width(win), bh = tl_nwindow_buffer_height(win);
+    void *layer = tl_layer_for_buffers(tl_nwindow_native(win), bw, bh, bw != tl_nwindow_width(win) || bh != tl_nwindow_height(win));
     EGLSurface s = a_eglCreateWindowSurface(d, cfg, layer, at);
-    tl_log_line("egl: window surface %p on layer %p (%dx%d), eglGetError %#x", s, layer, tl_nwindow_width(win), tl_nwindow_height(win), a_eglGetError());
+    tl_log_line("egl: window surface %p on layer %p (%dx%d, drawn at %dx%d), eglGetError %#x", s, layer, tl_nwindow_width(win), tl_nwindow_height(win), bw, bh, a_eglGetError());
     return s;
 }
 static EGLBoolean w_eglDestroySurface(EGLDisplay d, EGLSurface s)

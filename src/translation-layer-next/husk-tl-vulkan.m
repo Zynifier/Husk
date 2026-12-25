@@ -42,6 +42,28 @@ typedef int (*pfn_enum_ext)(const char *, uint32_t *, vk_ext_props *);
 typedef int (*pfn_create_instance)(const vk_instance_ci *, const void *, void **);
 typedef int (*pfn_create_metal_surface)(void *, const vk_metal_surface_ci *, const void *, uint64_t *);
 
+/* The layer an OpenGL ES window is drawn on. ANGLE draws at a layer's bounds times its scale, so buffers of another size than the window's get a layer
+ * of exactly that size over the window's, stretched to it -- what Android's compositor does. */
+void *tl_layer_for_buffers(void *window_layer, int w, int h, bool scaled)
+{
+    CALayer *window = (__bridge CALayer *)window_layer;
+    if (!window) return window_layer;
+    CAMetalLayer *l = nil;
+    for (CALayer *c in window.sublayers) if ([c.name isEqualToString:@"husk-buffers"]) l = (CAMetalLayer *)c;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!scaled) [l removeFromSuperlayer];
+    else {
+        if (!l) { l = [CAMetalLayer layer]; l.name = @"husk-buffers"; l.opaque = YES; l.anchorPoint = CGPointZero; [window addSublayer:l]; }
+        l.contentsScale = 1;
+        l.bounds = CGRectMake(0, 0, w, h);
+        l.position = window.bounds.origin;
+        l.affineTransform = CGAffineTransformMakeScale(window.bounds.size.width / w, window.bounds.size.height / h);
+    }
+    [CATransaction commit];
+    return scaled ? (__bridge void *)l : window_layer;
+}
+
 static struct {
     pthread_once_t once;
     char path[1024];
