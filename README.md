@@ -21,11 +21,20 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Leviidev/Husk?style=flat-square&color=5B49EB&labelColor=111111" alt="GPL-2.0-or-later"></a>
 </p>
 
-Add an APK, tap it, and it opens full-screen.
+Husk runs Android apps and games on an iPhone. Add an APK, tap it, and it opens
+full-screen. It does this three ways:
 
 - **Translation layer** — the game’s own 64-bit Android code runs on the iPhone. Husk stands in for Android around it (C library, Java, GL, Vulkan, audio, input). No Android boot; a game starts in seconds.
 - **Emulation** — a full LineageOS guest under QEMU, for apps the translation layer cannot run yet.
 - **PS4** — fake packages and game folders on iOS 17.4+.
+
+This repository is the Husk source: the iOS app, the translation layer and QEMU
+emulation layer, the build scripts that assemble them into an IPA, and the patches
+they apply. It is a fork of upstream [Husk](https://github.com/Leviidev/Husk) that
+also carries the **libUE4.so anti-tamper tooling** in
+[`patches/libue4-anti-tamper/`](patches/libue4-anti-tamper/), for running protected
+Unreal Engine 4 titles under the translation layer (see
+[Running a protected UE4 game](#running-a-protected-ue4-game) below).
 
 ## Install
 
@@ -79,6 +88,47 @@ An Unreal Engine 4 APK can be built as an app that opens straight into the game,
 ```
 
 The game's libraries are converted on the Mac and embedded as the app's own, so AltStore, SideStore or Xcode signs them with it. The IPA contains the game; do not distribute it.
+
+## Running a protected UE4 game
+
+Some Unreal Engine 4 titles ship `libUE4.so` with a VMProtect-style integrity guard.
+When Husk AOT-translates that ELF into an iOS dylib at launch, the guard computes an
+unmapped indirect-branch target and the game crashes immediately
+(`EXC_BAD_ACCESS` / `CODESIGNING "Invalid Page"`). The tooling in
+[`patches/libue4-anti-tamper/`](patches/libue4-anti-tamper/) defeats that guard by
+making each lethal function return right after its prologue, before the poisoned
+dispatch runs. The patch is six 20-byte windows and leaves the file size unchanged.
+
+Setup (from a copy of the game you own):
+
+1. Install the Python deps the patcher needs:
+
+   ```sh
+   pip install capstone numpy
+   ```
+
+2. Pull `libUE4.so` out of the APK (`lib/arm64-v8a/libUE4.so`), and get one
+   `aot-v10-<hash>-libUE4.so.dylib` that Husk generated from it (any recent one — the
+   code layout is stable across hashes). The dylib is used only for analysis; the ELF
+   is the real patch target, because Husk re-AOTs it every launch.
+
+3. Produce the patched library:
+
+   ```sh
+   python patches/libue4-anti-tamper/patch_libue4_so.py \
+       libUE4.so libUE4.patched.so aot-v10-<hash>-libUE4.so.dylib
+   ```
+
+   For a different build, derive `--arena` from a crash (`x9` page) and verify `--map`
+   against a shared prologue — see
+   [`patches/libue4-anti-tamper/README.md`](patches/libue4-anti-tamper/README.md).
+
+4. Swap `libUE4.patched.so` in for the original (repack the APK, or replace the file
+   Husk runs on the device) and launch. Use `patches/libue4-anti-tamper/husk_dump.js`
+   with Frida if you need to diagnose a fresh crash address.
+
+The patcher edits a copyrighted game binary; keep the input and output on your own
+device and do not distribute either.
 
 ## Licence
 

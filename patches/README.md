@@ -36,3 +36,19 @@ is incompatible with GPLv2 and must not be copied into Husk. See
 UTM's build script (`scripts/build_dependencies.sh`), which Husk's
 `scripts/build_ios.sh` borrows its toolchain setup from, is ISC-licensed
 (credited to Angelo Haller, 2014) and therefore permissive.
+
+## `libue4-anti-tamper/`
+
+Not a source patch — a tool that patches a **game's own** `libUE4.so` so it runs
+under Husk. Some Unreal Engine 4 titles ship a VMProtect-style integrity guard that,
+under Husk's AOT translation, computes an unmapped indirect-branch target and crashes
+the game on launch (`EXC_BAD_ACCESS` / `CODESIGNING "Invalid Page"`). The patcher
+short-circuits each guard function so it returns right after its prologue, before the
+poisoned dispatch runs.
+
+- `patch_libue4_so.py` — offset-independent patcher (needs `capstone` + `numpy`).
+- `husk_dump.js` — Frida diagnostic for locating the poisoned dispatch at runtime.
+
+See [`libue4-anti-tamper/README.md`](libue4-anti-tamper/README.md) for the full
+write-up and usage. Patches a copyrighted game binary you own a copy of; the result
+is for your own device and must not be distributed.
