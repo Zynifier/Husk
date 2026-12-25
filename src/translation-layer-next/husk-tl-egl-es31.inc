@@ -16,7 +16,7 @@ typedef struct { char name[72]; int binding; bool block; } es31_bind;
 #define ES31_SHADERS 1024
 #define ES31_BINDS 32
 #define ES31_ATTACHED 2048
-static struct { unsigned shader; int n; es31_bind b[ES31_BINDS]; } g_es31_sh[ES31_SHADERS];
+static struct { unsigned shader; bool compute; int n; es31_bind b[ES31_BINDS]; } g_es31_sh[ES31_SHADERS];
 static struct { unsigned prog, shader; } g_es31_att[ES31_ATTACHED];
 static int g_es31_natt;
 static pthread_mutex_t g_es31_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -132,6 +132,22 @@ static char *oes_external_rewrite(const char *src)
     return out;
 }
 
+/* A compute shader is made an empty vertex shader, as Unreal ends the game over a program that does not link (w_glLinkProgram adds the
+ * fragment one): the program is there and dispatching it does nothing. */
+static unsigned (*r_glCreateShader)(unsigned);
+static unsigned w_glCreateShader(unsigned type)
+{
+    bool compute = g_es31_shim && type == 0x91B9 /* GL_COMPUTE_SHADER */;
+    unsigned sh = r_glCreateShader(compute ? 0x8B31 /* GL_VERTEX_SHADER */ : type);
+    if (!g_es31_shim) return sh;
+    pthread_mutex_lock(&g_es31_mu);
+    int slot = (int)(sh % ES31_SHADERS);
+    g_es31_sh[slot].shader = sh; g_es31_sh[slot].compute = compute; g_es31_sh[slot].n = 0;
+    pthread_mutex_unlock(&g_es31_mu);
+    return sh;
+}
+static bool es31_is_compute(unsigned sh) { return g_es31_sh[sh % ES31_SHADERS].shader == sh && g_es31_sh[sh % ES31_SHADERS].compute; }
+
 static void (*r_glShaderSource)(unsigned, int, const char *const *, const int *);
 static void w_glShaderSource(unsigned sh, int count, const char *const *str, const int *len)
 {
@@ -141,6 +157,13 @@ static void w_glShaderSource(unsigned sh, int count, const char *const *str, con
     char *cat = malloc(total + 1); size_t k = 0;
     for (int i = 0; i < count; i++) if (str[i]) { size_t l = len && len[i] >= 0 ? (size_t)len[i] : strlen(str[i]); memcpy(cat + k, str[i], l); k += l; }
     cat[k] = 0;
+    if (g_es31_shim && es31_is_compute(sh)) {
+        free(cat);
+        static atomic_int said; if (said < 40 && said++ < 40) tl_log_line("es31: a compute shader that is not run: %.60s", str[0] ? str[0] : "");
+        const char *empty = "#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n";
+        r_glShaderSource(sh, 1, &empty, NULL);
+        return;
+    }
     char *ext = oes_external_rewrite(cat);
     if (ext) { free(cat); cat = ext; k = strlen(cat); }
     if (!g_es31_shim) {
@@ -194,6 +217,22 @@ static void w_glAttachShader(unsigned prog, unsigned sh)
 static void (*r_glLinkProgram)(unsigned);
 static void w_glLinkProgram(unsigned prog)
 {
+    if (g_es31_shim && a_eglGetProcAddress) {
+        bool compute = false;
+        pthread_mutex_lock(&g_es31_mu);
+        for (int a = 0; a < g_es31_natt && a < ES31_ATTACHED && !compute; a++)
+            compute = g_es31_att[a].prog == prog && es31_is_compute(g_es31_att[a].shader);
+        pthread_mutex_unlock(&g_es31_mu);
+        if (compute) {
+            unsigned (*create)(unsigned) = a_eglGetProcAddress("glCreateShader");
+            void (*source)(unsigned, int, const char *const *, const int *) = a_eglGetProcAddress("glShaderSource");
+            void (*compile)(unsigned) = a_eglGetProcAddress("glCompileShader"), (*del)(unsigned) = a_eglGetProcAddress("glDeleteShader");
+            void (*attach)(unsigned, unsigned) = a_eglGetProcAddress("glAttachShader");
+            const char *empty = "#version 300 es\nvoid main() {}\n";
+            unsigned fs = create(0x8B30 /* GL_FRAGMENT_SHADER */);
+            source(fs, 1, &empty, NULL); compile(fs); attach(prog, fs); del(fs);   /* goes with the program */
+        }
+    }
     r_glLinkProgram(prog);
     if (!g_es31_shim || !a_eglGetProcAddress) return;
     static int (*getloc)(unsigned, const char *); static unsigned (*getblk)(unsigned, const char *);
@@ -230,6 +269,8 @@ static void w_glGetIntegerv(unsigned pname, int *data)
 {
     if (g_es31_shim && data) *data = 0;   /* a 3.1-only limit is an error on the 3.0 context, which writes nothing */
     r_glGetIntegerv(pname, data);
+    /* Unreal sizes its compute uniform buffer from this and writes to it even so: 0 is a heap overflow. What the other stages have. */
+    if (g_es31_shim && pname == 0x8263 /* GL_MAX_COMPUTE_UNIFORM_COMPONENTS */ && data && *data < 1024) *data = 4096;
     if (g_es31_shim && pname == 0x821C /* GL_MINOR_VERSION */ && data && *data == 0) *data = g_es3_minor;
 }
 
