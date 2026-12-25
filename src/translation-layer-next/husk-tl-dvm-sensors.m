@@ -164,6 +164,7 @@ NAT(N_read)
 /* The battery, as BatteryManager and ACTION_BATTERY_CHANGED give it: UIDevice's level and state, read on the main thread (UIKit) and kept
  * here; the first read turns monitoring on and answers unknown (-1) until the main thread has looked. Not on a Mac (host tests). */
 static _Atomic int g_battery = -1;
+static void (*_Atomic g_battery_changed)(int);        /* told of each change, on the main thread */
 #if TARGET_OS_IOS
 static void battery_update(void)
 {
@@ -179,11 +180,14 @@ static void battery_update(void)
     default: status = 1; plugged = 0; break;
     }
     atomic_store(&g_battery, pct | status << 8 | plugged << 16);
+    void (*changed)(int) = atomic_load(&g_battery_changed);
+    if (changed) changed(atomic_load(&g_battery));
 }
 #endif
-NAT(N_battery)
+int tl_battery(void (*changed)(int));
+int tl_battery(void (*changed)(int))
 {
-    (void)self; (void)a;
+    if (changed) atomic_store(&g_battery_changed, changed);
 #if TARGET_OS_IOS
     static atomic_flag started = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set(&started)) dispatch_async(dispatch_get_main_queue(), ^{
@@ -193,7 +197,12 @@ NAT(N_battery)
             [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { (void)note; battery_update(); }];
     });
 #endif
-    jvalue v; v.j = 0; v.i = atomic_load(&g_battery); *ret = v;
+    return atomic_load(&g_battery);
+}
+NAT(N_battery)
+{
+    (void)self; (void)a;
+    jvalue v; v.j = 0; v.i = tl_battery(NULL); *ret = v;
     return true;
 }
 

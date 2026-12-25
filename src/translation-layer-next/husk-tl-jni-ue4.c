@@ -172,6 +172,20 @@ static void GA_startAuth(tl_jcall *c)
     else husk_ue4_auth_response(NULL);
 }
 
+/*
+ * BatteryReceiver: the engine keeps the level it is sent and starts from 0, which Fortnite takes for a phone about to die: it stays at
+ * 30 fps whatever its settings say. A level not known (yet) is told as a full battery.
+ */
+int tl_battery(void (*changed)(int));
+#define BATTERY "com/epicgames/ue4/BatteryReceiver"
+static void battery_event(int b)
+{
+    void (*fn)(void *, void *, int, int, int) = tl_jni_native(BATTERY, "dispatchEvent", "(III)V");
+    if (b < 0) b = 100 | 5 << 8;                                               /* BATTERY_STATUS_FULL */
+    if (fn) fn(tl_jni_env(), NULL, b >> 8 & 0xff, b & 0xff, 250);              /* status, percent, tenths of a degree: iOS does not say */
+}
+static void BR_start(tl_jcall *c) { (void)c; battery_event(tl_battery(battery_event)); }
+
 /* com.epicgames.mobile.eossdk.EOSSDK: the statics Epic Online Services' native library calls while it starts */
 #define EOS "com/epicgames/mobile/eossdk/EOSSDK"
 static void EOS_void(tl_jcall *c) { (void)c; }
@@ -230,6 +244,7 @@ static const tl_jhle k_hle[] = {
     M_(CLS, "AndroidThunkJava_ForceQuit", "()V", GA_forceQuit),
     M_(CLS, "AndroidThunkJava_InitHMDs", "()V", GA_initHMDs),
     M_(CLS, "AndroidThunkJava_StartAuthSession", "(Ljava/lang/String;)V", GA_startAuth),
+    M_(BATTERY, "startReceiver", "(Landroid/app/Activity;)V", BR_start),
     M_("android/app/ActivityThread", "currentActivityThread", "()Landroid/app/ActivityThread;", AT_current),
     M_("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", EOS_context),
     M_("android/app/ActivityThread", "getApplication", "()Landroid/app/Application;", EOS_context),
