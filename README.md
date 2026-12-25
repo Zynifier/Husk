@@ -69,6 +69,17 @@ That produces `build/Husk.ipa`. Later app-only rebuilds: `./scripts/package_ipa.
 
 The PS4 layer is the one piece `ci_build.sh` does not build: `libhuskps4.dylib` is husk-fex's FEXCore plus Bachata-S4's core (branch `husk`), two trees this repository does not vendor. `./scripts/build_ps4_ios.sh` builds it into `build/ios-arm64/lib` from `BACHATA_DIR` and `HUSK_FEX_DIR`, and `package_ipa.sh` refuses to package a bundle without it, so build it first if you want a complete IPA.
 
+### One game as its own app
+
+An Unreal Engine 4 APK can be built as an app that opens straight into the game, with no Husk screen, JIT, or certificate import:
+
+```sh
+./scripts/build_angle_ios.sh                          # once
+./scripts/build_direct_ipa.sh game.apk "Game Name"    # build/Game Name.ipa
+```
+
+The game's libraries are converted on the Mac and embedded as the app's own, so AltStore, SideStore or Xcode signs them with it. The IPA contains the game; do not distribute it.
+
 ## Licence
 
 GPL-2.0-or-later. Husk links QEMU (GPLv2), so the shipped binary is a combined GPLv2 work. It cannot go on the App Store. See [docs/01-licensing.md](docs/01-licensing.md).

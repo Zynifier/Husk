@@ -1,0 +1,147 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * One Unreal Engine 4 game as an app of its own: it opens straight into the game, with no launcher and no JIT.
+ * scripts/build_direct_ipa.sh puts the APK in the bundle as game.apk, and its libraries, converted ahead of time, in Frameworks.
+ */
+#import <AVFoundation/AVFoundation.h>
+#import <AuthenticationServices/AuthenticationServices.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <UIKit/UIKit.h>
+
+#include "husk-tl-ld.h"
+#include "husk-tl-unity-app.h"
+
+@interface GameView : UIView <ASWebAuthenticationPresentationContextProviding>
+@end
+
+static __weak GameView *g_view;
+static ASWebAuthenticationSession *g_auth;          /* lives while the login page is up */
+
+static void show_login(const char *url, const char *scheme)
+{
+    NSURL *page = [NSURL URLWithString:@(url)];
+    NSString *back = @(scheme);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!page) { husk_ue4_auth_response(NULL); return; }
+        [g_auth cancel];
+        g_auth = [[ASWebAuthenticationSession alloc] initWithURL:page callbackURLScheme:back completionHandler:^(NSURL *to, NSError *e) {
+            dispatch_async(dispatch_get_main_queue(), ^{ husk_ue4_auth_response(to.absoluteString.UTF8String); });
+        }];
+        g_auth.presentationContextProvider = g_view;
+        if (![g_auth start]) husk_ue4_auth_response(NULL);
+    });
+}
+
+@implementation GameView {
+    BOOL _started;
+    UITouch *_slots[10];                /* a touch's place here is its Android pointer id */
+}
+
++ (Class)layerClass { return CAMetalLayer.class; }
+- (ASPresentationAnchor)presentationAnchorForWebAuthenticationSession:(ASWebAuthenticationSession *)s { return self.window; }
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    CGFloat k = self.contentScaleFactor;
+    int w = (int)lround(self.bounds.size.width * k), h = (int)lround(self.bounds.size.height * k);
+    if (_started || !self.window || w <= h) return;         /* the game is told its size once: wait for landscape */
+    _started = YES;
+    ((CAMetalLayer *)self.layer).drawableSize = CGSizeMake(w, h);
+
+    NSBundle *b = NSBundle.mainBundle;
+    NSString *data = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    setenv("TL_NO_XMEM", "1", 1);                           /* never ask for executable memory */
+    setenv("TL_UE4_NO_VULKAN", "1", 1);
+    g_view = self;
+    husk_ue4_set_auth_handler(show_login);
+    tl_ld_set_aot_dir(b.privateFrameworksPath.fileSystemRepresentation);
+    if (!husk_ue4_launch([b pathForResource:@"game" ofType:@"apk"].fileSystemRepresentation, data.fileSystemRepresentation,
+                         (__bridge void *)self.layer, w, h,
+                         [b.privateFrameworksPath stringByAppendingPathComponent:@"libANGLE-shared.dylib"].fileSystemRepresentation,
+                         [b pathForResource:@"cacert" ofType:@"pem"].fileSystemRepresentation)) {
+        [self showFailure];
+        return;
+    }
+    [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
+        int state = husk_unity_state();
+        if (state == HUSK_UNITY_STARTING) return;
+        [t invalidate];
+        if (state == HUSK_UNITY_FAILED) [self showFailure];
+    }];
+}
+
+- (void)showFailure
+{
+    UILabel *l = [[UILabel alloc] initWithFrame:self.bounds];
+    l.text = @"The game could not start.\nSee native-run.log in this app's folder in Files.";
+    l.numberOfLines = 0; l.textAlignment = NSTextAlignmentCenter; l.textColor = UIColor.whiteColor;
+    [self addSubview:l];
+}
+
+- (void)send:(NSSet<UITouch *> *)touches phase:(int)phase
+{
+    CGFloat k = self.contentScaleFactor;
+    for (UITouch *t in touches) {
+        int id = -1;
+        for (int i = 0; i < 10; i++) if (_slots[i] == t) id = i;
+        if (phase == 0) for (int i = 0; i < 10 && id < 0; i++) if (!_slots[i]) { _slots[i] = t; id = i; }
+        if (id < 0) continue;
+        CGPoint p = [t locationInView:self];
+        husk_unity_touch(phase, id, (float)(p.x * k), (float)(p.y * k));
+        if (phase == 2) _slots[id] = nil;
+    }
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:t phase:0]; }
+- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:t phase:1]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:t phase:2]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:t phase:2]; }
+@end
+
+@interface GameController : UIViewController
+@end
+@implementation GameController
+- (void)loadView
+{
+    GameView *v = [GameView new];
+    v.multipleTouchEnabled = YES;
+    v.backgroundColor = UIColor.blackColor;
+    v.contentScaleFactor = UIScreen.mainScreen.nativeScale;
+    self.view = v;
+}
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
+@end
+
+@interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+@implementation SceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
+{
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    self.window.rootViewController = [GameController new];
+    [self.window makeKeyAndVisible];
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene { husk_unity_set_paused(false); }
+- (void)sceneWillResignActive:(UIScene *)scene { husk_unity_set_paused(true); }
+@end
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@end
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options
+{
+    app.idleTimerDisabled = YES;
+    [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
+    [AVAudioSession.sharedInstance setActive:YES error:nil];
+    return YES;
+}
+@end
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool { return UIApplicationMain(argc, argv, nil, @"AppDelegate"); }
+}

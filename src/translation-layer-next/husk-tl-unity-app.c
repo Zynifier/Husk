@@ -385,6 +385,7 @@ static void *launch_thread(void *arg)
             .metal_layer = A.layer, .angle_egl = A.angle, .angle_gles = NULL, .frame_dir = NULL, .frame_every = 0,
         };
         if (A.vulkan[0]) tl_vk_configure(A.vulkan, NULL, 0);
+        tl_log_line("ue4: built " __DATE__ " " __TIME__);
         tl_log_line("ue4: starting %s as %s, %dx%d (Vulkan: %s)", A.apk, A.package, A.width, A.height, A.vulkan[0] ? A.vulkan : "none");
         tl_audio_install();
         ok = tl_na_start(&cfg) && tl_na_run();
