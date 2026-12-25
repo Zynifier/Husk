@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include "husk-tl-nativeactivity.h"
 
+#include <malloc/malloc.h>
 #include <dirent.h>
 #include <limits.h>
 #include <pthread.h>
@@ -212,6 +213,88 @@ static void drop_empty_saves(const char *dir, int depth)
     closedir(d);
 }
 
+/*
+ * The engine's allocator where address space is short. FMallocBinned3 (Fortnite 17.30, UE 4.26) reserves 37 GiB in one mmap, which an iPhone app
+ * without the extended-virtual-addressing entitlement (a sideloaded one) is refused, and the engine aborts in its first constructor. It makes that
+ * allocator only while its GMalloc is null, so GMalloc is given one over malloc before any constructor runs. That is a store to data: no JIT needed.
+ */
+static void *um_malloc(void *self, size_t n, uint32_t align)
+{
+    (void)self;
+    void *p = NULL;
+    if (align <= 16) p = malloc(n);                     /* 16 is what the engine wants by default, and what malloc gives */
+    else if (posix_memalign(&p, align, n) != 0) p = NULL;
+    if (!p) tl_log_line("ue4: out of memory: %zu bytes", n);
+    return p;
+}
+/* A small block waits its turn before malloc may have it again. The engine calls and removes the delegates of its shader-code list on different
+ * threads with no lock, and one removed in the middle of a call must stay readable for that call: malloc would hand it out, or clear it, at once.
+ * shortcut: this narrows the engine's race and cannot close it; grow the queue if a delegate is still seen gone. */
+#define UM_WAIT 65536u                                  /* blocks of at most 64 bytes: 4 MiB */
+static _Atomic(void *) g_um_wait[UM_WAIT];
+static void um_free(void *self, void *p)
+{
+    (void)self;
+    static atomic_uint next;
+    if (p && malloc_size(p) <= 64) p = atomic_exchange(&g_um_wait[atomic_fetch_add(&next, 1) % UM_WAIT], p);
+    free(p);
+}
+static void *um_realloc(void *self, void *p, size_t n, uint32_t align)
+{
+    if (!n) { um_free(self, p); return NULL; }
+    if (p && align <= 16) return realloc(p, n);
+    void *q = um_malloc(self, n, align);
+    if (p && q) { size_t old = malloc_size(p); memcpy(q, p, old < n ? old : n); free(p); }
+    return q;
+}
+static size_t um_quantize(void *self, size_t n, uint32_t align) { (void)self; (void)align; return n; }
+static bool um_size(void *self, void *p, size_t *out) { (void)self; *out = malloc_size(p); return true; }
+static bool um_no(void) { return false; }
+static bool um_yes(void) { return true; }
+static void um_nothing(void) {}
+static const uint16_t *um_name(void) { return u"malloc"; }
+/* FMalloc's virtual functions, in 4.26's order */
+static void *const um_vtable[] = {
+    um_nothing, um_nothing,                             /* the destructors */
+    um_no,                                              /* Exec */
+    um_malloc, um_malloc, um_realloc, um_realloc, um_free,      /* Malloc, TryMalloc, Realloc, TryRealloc, Free */
+    um_quantize, um_size,                               /* QuantizeSize, GetAllocationSize */
+    um_nothing, um_nothing, um_nothing,                 /* Trim, SetupTLSCaches, ClearAndDisableTLSCaches */
+    um_nothing, um_nothing, um_nothing, um_nothing,     /* InitializeStatsMetadata, UpdateStats, GetAllocatorStats, DumpAllocatorStats */
+    um_yes, um_yes, um_name,                            /* IsInternallyThreadSafe, ValidateHeap, GetDescriptiveName */
+};
+
+/* GMalloc, as the engine's own operator delete reaches it: adrp xN; ldr x0, [xN, #GMalloc]; ldr xV, [x0]; ldr xF, [xV, #0x38]. NULL when the code is
+ * not that, 0x38 being Free's place in the table above: an engine whose FMalloc is laid out otherwise is left alone. */
+static void **find_gmalloc(const uint32_t *pc)
+{
+    if (!pc) return NULL;
+    if ((*pc & 0xFC000000u) == 0x14000000u) pc += (int32_t)(*pc << 6) >> 6;      /* b FMemory::Free */
+    uint64_t page[32] = {0}; void **found = NULL; int vt = -1;
+    for (int i = 0; i < 16; i++, pc++) {
+        uint32_t w = *pc, rd = w & 31, rn = (w >> 5) & 31, off = ((w >> 10) & 0xFFF) * 8;
+        if ((w & 0x9F000000u) == 0x90000000u)
+            page[rd] = ((uint64_t)(uintptr_t)pc & ~0xFFFull) + ((uint64_t)((int64_t)(int32_t)(((w >> 5) & 0x7FFFF) << 13 | ((w >> 29) & 3) << 11) >> 11) << 12);
+        else if ((w & 0xFFC00000u) == 0xF9400000u) {      /* ldr xRd, [xRn, #off] */
+            if (rd == 0 && page[rn]) found = (void **)(uintptr_t)(page[rn] + off);
+            else if (found && rn == 0 && off == 0) vt = (int)rd;
+            else if (vt >= 0 && (int)rn == vt) return off == 0x38 ? found : NULL;
+        }
+    }
+    return NULL;
+}
+
+static void use_system_malloc(void)
+{
+    static const void *const allocator[2] = { um_vtable };
+    tl_lib *ue = tl_mm_address_space_short() ? tl_ld_load("libUE4.so") : NULL;      /* mapped, its constructors not yet run */
+    if (!ue) return;
+    void **gmalloc = find_gmalloc(tl_ld_sym(ue, "_ZdlPv"));
+    if (!gmalloc || *gmalloc) { tl_log_line("ue4: the engine keeps its own allocator: GMalloc was not found"); return; }
+    *gmalloc = (void *)allocator;
+    tl_log_line("ue4: malloc for the engine's memory: its own allocator reserves more address space than there is");
+}
+
 bool tl_na_start(const tl_ga_config *cfg)
 {
     N.cfg = *cfg;
@@ -264,6 +347,7 @@ bool tl_na_start(const tl_ga_config *cfg)
     static const char *const libs[] = { "c++_shared", "EOSSDK", "UE4", NULL };
     for (int i = 0; libs[i]; i++) {
         if (!strcmp(libs[i], "EOSSDK") && !tl_ld_has_lib("libEOSSDK.so")) continue;      /* Epic Online Services: only the games that use it ship it */
+        if (!strcmp(libs[i], "UE4")) use_system_malloc();
         load_library(libs[i]);
         if (tl_jni_pending()) { tl_log_line("ue4: loading lib%s.so failed", libs[i]); return false; }
     }
