@@ -213,6 +213,24 @@ static void drop_empty_saves(const char *dir, int depth)
     closedir(d);
 }
 
+/* Shaders saved before GL_MAX_COMPUTE_UNIFORM_COMPONENTS was answered may have been written from a damaged heap, and Unreal ends the game over one
+ * that does not load; ones from before es31_invariant lose pixels, and before es31_compute do nothing. They are dropped once; the engine makes them again. */
+static void drop_old_shaders(const char *data, const char *ext)
+{
+    char mark[1200], dir[1200]; struct stat st;
+    snprintf(mark, sizeof(mark), "%s/.shaders-7", data); snprintf(dir, sizeof(dir), "%s/ProgramBinaryCache", ext);
+    if (stat(mark, &st) == 0) return;
+    DIR *d = opendir(dir); bool ok = true;
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        char p[2300]; snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        if (lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (unlink(p) != 0) ok = false; else tl_log_line("ue4: removed old saved shaders, %s (%lld MB)", e->d_name, (long long)st.st_size >> 20);
+    }
+    if (d) closedir(d);
+    FILE *f = ok ? fopen(mark, "w") : NULL;
+    if (f) fclose(f);
+}
+
 /*
  * The engine's allocator where address space is short. FMallocBinned3 (Fortnite 17.30, UE 4.26) reserves 37 GiB in one mmap, which an iPhone app
  * without the extended-virtual-addressing entitlement (a sideloaded one) is refused, and the engine aborts in its first constructor. It makes that
@@ -343,6 +361,7 @@ bool tl_na_start(const tl_ga_config *cfg)
     }
     tl_ue4_hle_install(cfg->package_name, cfg->apk_path, cfg->data_dir, N.ext_dir);
     drop_empty_saves(N.data, 0);
+    drop_old_shaders(N.data, N.ext_dir);
 
     N.activity = tl_jni_new_object(tl_jni_class(CLS));
     tl_hle_set_activity(N.activity);

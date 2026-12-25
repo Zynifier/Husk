@@ -33,6 +33,12 @@ int main(void)
         for (unsigned i = 0; i < UM_WAIT; i++) held |= g_um_wait[i] == d;
         assert(!held);
     }
+    /* saved shaders from before the heap fix go once; what the engine saves after that stays */
+    char data[] = "/tmp/ue4shXXXXXX", cache[200], file[260], cmd[260]; assert(mkdtemp(data));
+    snprintf(cache, sizeof(cache), "%s/ProgramBinaryCache", data); snprintf(file, sizeof(file), "%s/GLSL", cache); mkdir(cache, 0755);
+    fclose(fopen(file, "w")); drop_old_shaders(data, data); assert(access(file, F_OK) != 0);
+    fclose(fopen(file, "w")); drop_old_shaders(data, data); assert(access(file, F_OK) == 0);
+    snprintf(cmd, sizeof(cmd), "%s/.shaders-7", data); unlink(cmd); unlink(file); rmdir(cache); rmdir(data);
     puts("ue4_malloc: ok");
     return 0;
 }
