@@ -22,6 +22,11 @@
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <TargetConditionals.h>
+#include <mach/mach.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 
 #include "husk-tl-ld.h"
 #include "husk-tl-va.h"
@@ -161,6 +166,18 @@ const char *tl_sysprop(const char *name)
 /* __system_property_find returns an opaque pointer that read() takes back. */
 /* sysinfo(2): what the engines ask for to size their caches -- how much RAM there is, and how much is free. */
 typedef struct { long uptime; unsigned long loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap; unsigned short procs, pad; unsigned long totalhigh, freehigh; unsigned int mem_unit; char pad2[4]; } guest_sysinfo;
+/* What the phone has, what this app may still take before iOS ends it, and what it holds, in bytes. False where there is no such limit (a Mac). */
+bool tl_memory_now(uint64_t *total, uint64_t *left, uint64_t *used)
+{
+#if TARGET_OS_IPHONE
+    size_t len = sizeof(*total); task_vm_info_data_t vm; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (sysctlbyname("hw.memsize", total, &len, NULL, 0) || task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n)) return false;
+    *left = os_proc_available_memory(); *used = vm.phys_footprint;
+    return *left != 0;
+#else
+    (void)total; (void)left; (void)used; return false;
+#endif
+}
 static int bionic_sysinfo(guest_sysinfo *si)
 {
     memset(si, 0, sizeof(*si));
@@ -169,7 +186,7 @@ static int bionic_sysinfo(guest_sysinfo *si)
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     si->uptime = ts.tv_sec;
     si->totalram = (unsigned long)mem;
-    si->freeram = (unsigned long)(mem / 4);
+    uint64_t left, used; si->freeram = (unsigned long)(tl_memory_now(&mem, &left, &used) ? left : mem / 4);
     si->mem_unit = 1;
     si->procs = 1;
     return 0;

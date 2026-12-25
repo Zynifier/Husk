@@ -104,8 +104,10 @@ static int synth_file_n(const void *content, size_t n)
     return fd;
 }
 
+bool tl_memory_now(uint64_t *total, uint64_t *left, uint64_t *used);
 static const char *synth_content(const char *path, char *buf, size_t n)
 {
+    uint64_t total, left, used;
     if (!strcmp(path, "/proc/cpuinfo")) {
         buf[0] = 0;
         long ncpu = getenv("TL_NCPU") ? atol(getenv("TL_NCPU")) : sysconf(_SC_NPROCESSORS_ONLN);
@@ -117,6 +119,11 @@ static const char *synth_content(const char *path, char *buf, size_t n)
         return buf;
     }
     if (!strcmp(path, "/proc/meminfo")) {
+        if (tl_memory_now(&total, &left, &used)) {          /* an engine told there is plenty never lets go of anything, and iOS ends it */
+            snprintf(buf, n, "MemTotal:       %llu kB\nMemFree:        %llu kB\nMemAvailable:   %llu kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+                     total >> 10, left >> 10, left >> 10);
+            return buf;
+        }
         snprintf(buf, n, "MemTotal:       11722000 kB\nMemFree:         3000000 kB\nMemAvailable:    5000000 kB\nBuffers:           10000 kB\nCached:          2000000 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n");
         return buf;
     }
@@ -131,7 +138,7 @@ static const char *synth_content(const char *path, char *buf, size_t n)
         return buf;
     }
     if (!strcmp(path, "/proc/self/status")) {
-        snprintf(buf, n, "Name:\tapp_process64\nState:\tR (running)\nTgid:\t%d\nPid:\t%d\nPPid:\t1\nUid:\t10001\t10001\t10001\t10001\nThreads:\t8\nVmRSS:\t  300000 kB\n", getpid(), getpid());
+        snprintf(buf, n, "Name:\tapp_process64\nState:\tR (running)\nTgid:\t%d\nPid:\t%d\nPPid:\t1\nUid:\t10001\t10001\t10001\t10001\nThreads:\t8\nVmRSS:\t  %llu kB\n", getpid(), getpid(), (unsigned long long)(tl_memory_now(&total, &left, &used) ? used >> 10 : 300000));
         return buf;
     }
     return NULL;
