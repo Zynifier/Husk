@@ -295,6 +295,8 @@ static void use_system_malloc(void)
     tl_log_line("ue4: malloc for the engine's memory: its own allocator reserves more address space than there is");
 }
 
+static bool is_fortnite(void) { return !strcmp(N.pkg, "com.epicgames.fortnite"); }
+
 bool tl_na_start(const tl_ga_config *cfg)
 {
     N.cfg = *cfg;
@@ -324,6 +326,10 @@ bool tl_na_start(const tl_ga_config *cfg)
     N.generic = !tl_ld_has_lib("libUE4.so");
     if (!N.generic) {
         tl_egl_es31_shim(true);
+        /* Fortnite picks its settings by lists of GPUs and phones, and gives one it does not know the lowest and hides the rest. It is told of a Galaxy
+         * S20 (the model goes with this, in ui_main's version call): every setting, 60 frames a second, and the shaders loaded ahead kept packed in
+         * memory (20 KB each, not 140), which an iPhone needs. */
+        if (is_fortnite()) tl_egl_gpu_name("Adreno (TM) 650");
     }
     if (cfg->angle_egl && !tl_egl_init(cfg->angle_egl, cfg->angle_gles, cfg->frame_dir, cfg->frame_every)) return false;
     tl_jni_init();
@@ -380,7 +386,7 @@ static void *ui_main(void *arg)
     if (!N.generic) {
         typedef void (*ver_fn)(void *env, void *self, void *release, int sdk, void *a, void *b, void *c, void *d);
         ver_fn set_version = (ver_fn)NATIVE("nativeSetAndroidVersionInformation", "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
-        if (set_version) set_version(env, activity, tl_jni_new_string("14"), 34, tl_jni_new_string("Google"), tl_jni_new_string("Pixel 8"),
+        if (set_version) set_version(env, activity, tl_jni_new_string("14"), 34, tl_jni_new_string(is_fortnite() ? "samsung" : "Google"), tl_jni_new_string(is_fortnite() ? "SM-G981U" : "Pixel 8"),
                                      tl_jni_new_string("shiba"), tl_jni_new_string("google"));
         typedef void (*glob_fn)(void *env, void *self, uint8_t ext, uint8_t pub, void *internal_path, void *external_path, uint8_t obb_in_apk, void *apk);
         glob_fn set_global = (glob_fn)NATIVE("nativeSetGlobalActivity", "(ZZLjava/lang/String;Ljava/lang/String;ZLjava/lang/String;)V");

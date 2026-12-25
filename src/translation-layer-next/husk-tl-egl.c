@@ -532,6 +532,8 @@ static bool ext_hidden(const char *name, size_t n)
 
 #include "husk-tl-egl-es31.inc"
 
+static const char *g_gpu_name;
+void tl_egl_gpu_name(const char *name) { g_gpu_name = name; }
 static const unsigned char *(*r_glGetString)(unsigned);
 static const unsigned char *w_glGetString(unsigned name)
 {
@@ -543,6 +545,7 @@ static const unsigned char *w_glGetString(unsigned name)
         int k = name == 0x1F02 ? 0 : name == 0x8B8C ? 1 : name == 0x1F01 ? 2 : 3;
         if (!atomic_exchange(&said[k], 1)) tl_log_line("gl: %s = %.200s", k == 0 ? "GL_VERSION" : k == 1 ? "GL_SHADING_LANGUAGE_VERSION" : k == 2 ? "GL_RENDERER" : "GL_VENDOR", (const char *)s);
     }
+    if (name == 0x1F01 /* GL_RENDERER */ && g_gpu_name) return (const unsigned char *)g_gpu_name;
     if (name != 0x1F03 /* GL_EXTENSIONS */ || !s) return s;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static const unsigned char *source; static char *filtered;
