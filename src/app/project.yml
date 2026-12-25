@@ -94,6 +94,8 @@ targets:
           - "-framework"
           - "AudioToolbox"
           - "-framework"
+          - "CFNetwork"
+          - "-framework"
           - "CoreText"
           - "-framework"
           - "CoreGraphics"

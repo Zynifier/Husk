@@ -7,6 +7,7 @@
 #define _DARWIN_C_SOURCE
 #include "husk-tl-jni.h"
 
+#include <CFNetwork/CFNetwork.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +42,24 @@ static const struct { const char *key, *value; } k_meta[] = {
     { "com.epicgames.ue4.GameActivity.bAllowIMU", "true" }, { "com.epicgames.ue4.GameActivity.bSupportsVulkan", "false" },
     { "com.epicgames.ue4.GameActivity.StartupPermissions", "" },
 };
+/* The Wi-Fi network's manual HTTP proxy, which Java has in http.proxyHost and http.proxyPort: the engine's libcurl does not look for the system's. */
+static const char *http_proxy(bool port)
+{
+    static char host[256], number[16];
+    CFDictionaryRef d = CFNetworkCopySystemProxySettings();
+    if (!d) return NULL;
+    int on = 0, n = 0;
+    CFNumberRef e = CFDictionaryGetValue(d, kCFNetworkProxiesHTTPEnable), p = CFDictionaryGetValue(d, kCFNetworkProxiesHTTPPort);
+    CFStringRef h = CFDictionaryGetValue(d, kCFNetworkProxiesHTTPProxy);
+    bool ok = e && CFNumberGetValue(e, kCFNumberIntType, &on) && on && p && CFNumberGetValue(p, kCFNumberIntType, &n) && n > 0
+              && h && CFStringGetCString(h, host, sizeof(host), kCFStringEncodingUTF8) && host[0];
+    CFRelease(d);
+    if (!ok) return NULL;
+    snprintf(number, sizeof(number), "%d", n);
+    if (port) tl_log_line("ue4: the game's HTTP goes through the Wi-Fi network's proxy, %s:%s", host, number);
+    return port ? number : host;
+}
+
 const char *tl_hle_manifest_meta(const char *key);
 const char *tl_ue4_meta(const char *key)
 {
@@ -51,6 +70,8 @@ const char *tl_ue4_meta(const char *key)
     if (!strcmp(key, "audiomanager.framesPerBuffer")) return "256";
     if (!strcmp(key, "audiomanager.optimalSampleRate")) return "48000";
     if (!strcmp(key, "ue4.display.getRefreshRate")) return "60";
+    if (!strcmp(key, "ue4.http.proxy.proxyHost")) return http_proxy(false);
+    if (!strcmp(key, "ue4.http.proxy.proxyPort")) return http_proxy(true);
     /* A setting forced from the environment ("key=value;key=value", keys without the com.epicgames.ue4.GameActivity. prefix), for trying things. */
     const char *force = getenv("TL_UE4_META");
     if (force) {
@@ -165,7 +186,7 @@ static void GA_androidId(tl_jcall *c) { c->ret = vl(tl_jni_new_string(tl_hle_and
 static void GA_refresh(tl_jcall *c) { c->ret = vi(60); }
 static void GA_refreshRates(tl_jcall *c) { jobj *a = tl_jni_new_prim_array('I', 1); ((int *)a->arr.data)[0] = 60; c->ret = vl(a); }
 static void GA_orientation(tl_jcall *c) { c->ret = vi(1); }                    /* landscape */
-static void GA_netType(tl_jcall *c) { c->ret = vi(1); }                        /* Wi-Fi */
+static void GA_netType(tl_jcall *c) { c->ret = vi(4); }                        /* ENetworkConnectionType: Wi-Fi (1 is no connection) */
 static void GA_netTime(tl_jcall *c) { c->ret = vj(0); }
 extern bool tl_pad_connected(int slot);
 static void GA_gamepad(tl_jcall *c) { c->ret = vz(tl_pad_connected(0)); }
