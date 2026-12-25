@@ -34,10 +34,26 @@ static const char *es31_fix(const char *s, bool glsl)
 
 static bool es31_ident(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 
-/* The 300 es text of a 310 es shader (malloc'd), with the bindings it dropped in rec[0..*nrec). Anything else is returned as it came. */
-static char *es31_downgrade(const char *src, size_t n, es31_bind *rec, int *nrec)
+static bool es31_word(const char *s, const char *w)
 {
-    char *out = malloc(n + 4096); size_t o = 0;
+    size_t l = strlen(w);
+    for (const char *p = s; (p = strstr(p, w)); p += l) if ((p == s || !es31_ident(p[-1])) && !es31_ident(p[l])) return true;
+    return false;
+}
+
+static bool es31_directive(const char *src, size_t i)       /* is src[i] on a preprocessor line? */
+{
+    while (i && src[i - 1] != '\n') i--;
+    while (src[i] == ' ' || src[i] == '\t') i++;
+    return src[i] == '#';
+}
+
+/* The 300 es text of a 310 es shader (malloc'd), with the bindings it dropped in rec[0..*nrec). Anything else is returned as it came.
+ * 3.1 pairs a vertex output with a fragment input by location, whatever their names; 3.0 pairs them by name and takes no location there
+ * (Unreal 4.27 shaders: var_COLOR0 -> in_COLOR0). Both sides are given the location's name with a #define. */
+static char *es31_downgrade(const char *src, size_t n, bool vertex, es31_bind *rec, int *nrec)
+{
+    char *out = malloc(n * 2 + 4096); size_t o = 0;          /* a #define is shorter than the declaration it is for */
     *nrec = 0;
     const char *ver = strstr(src, "#version 310 es");
     if (!ver) ver = strstr(src, "#version 320 es");
@@ -99,6 +115,13 @@ static char *es31_downgrade(const char *src, size_t n, es31_bind *rec, int *nrec
                 }
                 if (kl) { memcpy(out + o, "layout(", 7); o += 7; memcpy(out + o, keep, kl); o += kl; out[o++] = ')'; }
                 i = j; continue;
+            }
+            char *loc = strstr(q, "location"), *leq = loc ? strchr(loc, '=') : NULL;
+            if (leq && d < n && src[d] == ';' && es31_word(decl, vertex ? "out" : "in") && !es31_directive(src, i)) {
+                size_t e = strcspn(decl, "[");
+                while (e && !es31_ident(decl[e - 1])) e--;
+                size_t st = e; while (st && es31_ident(decl[st - 1])) st--;
+                if (e > st) { o += (size_t)sprintf(out + o, "\n#define %.*s husk_v%d\n", (int)(e - st), decl + st, atoi(leq + 1)); i = j; continue; }
             }
             memcpy(out + o, src + i, j - i); o += j - i; i = j; continue;
         }
@@ -173,7 +196,10 @@ static void w_glShaderSource(unsigned sh, int count, const char *const *str, con
         return;
     }
     es31_bind rec[ES31_BINDS]; int nrec = 0;
-    char *down = es31_downgrade(cat, k, rec, &nrec);
+    static void (*getiv)(unsigned, unsigned, int *);
+    if (!getiv && a_eglGetProcAddress) getiv = a_eglGetProcAddress("glGetShaderiv");
+    int type = 0; if (getiv) getiv(sh, 0x8B4F /* GL_SHADER_TYPE */, &type);
+    char *down = es31_downgrade(cat, k, type == 0x8B31 /* GL_VERTEX_SHADER */, rec, &nrec);
     /* Unity's 3.1 shaders give uniforms explicit locations (UNITY_LOCATION(x) -> layout(location = x)), which ES 3.0 refuses
      * on anything but inputs and outputs; its own switch turns them off. */
     /* Unity gives explicit locations only to samplers, and the location is the texture unit: each becomes a binding, set after link. */
