@@ -131,6 +131,44 @@ static char *es31_downgrade(const char *src, size_t n, bool vertex, es31_bind *r
     return out;
 }
 
+/* Buffer textures (GL_EXT_texture_buffer) are 2D ones here, ES31_TB_W texels to a row (es31_tb_flush fills them): samplerBuffer becomes
+ * sampler2D, and texelFetch() on one goes through a function that turns the index into a row and a column. NULL: nothing to change. */
+#define ES31_TB_SHIFT 12
+#define ES31_TB_W (1 << ES31_TB_SHIFT)
+static char *es31_texbuf_rewrite(const char *src)
+{
+    const char *first = strstr(src, "samplerBuffer");
+    if (!first) return NULL;
+    while (first > src && first[-1] != '\n') first--;
+    struct { const char *at; size_t n; } name[32]; int names = 0;
+    size_t n = strlen(src), o = 0;
+    char *out = malloc(n + 1024);
+    for (size_t i = 0; i < n;) {
+        if (src + i == first)
+            for (const char *t = " iu"; *t; t++) {
+                char k[2] = { *t == ' ' ? 0 : *t, 0 };
+                o += (size_t)sprintf(out + o, "highp %svec4 husk_tb(highp %ssampler2D s, highp int i) { return texelFetch(s, ivec2(i & %d, i >> %d), 0); }\n",
+                                     k, k, ES31_TB_W - 1, ES31_TB_SHIFT);
+            }
+        if (!strncmp(src + i, "samplerBuffer", 13) && !es31_ident(src[i + 13])) {
+            memcpy(out + o, "sampler2D", 9); o += 9; i += 13;
+            size_t b = i; while (src[b] == ' ' || src[b] == '\t') b++;
+            size_t e = b; while (es31_ident(src[e])) e++;
+            if (e > b && names < 32) { name[names].at = src + b; name[names++].n = e - b; }
+            continue;
+        }
+        if (!strncmp(src + i, "texelFetch", 10) && (i == 0 || !es31_ident(src[i - 1]))) {
+            size_t b = i + 10; while (src[b] == ' ' || src[b] == '(') b++;
+            size_t e = b; while (es31_ident(src[e])) e++;
+            int k = 0; while (k < names && (name[k].n != e - b || memcmp(name[k].at, src + b, e - b))) k++;
+            if (k < names) { memcpy(out + o, "husk_tb", 7); o += 7; i += 10; continue; }
+        }
+        out[o++] = src[i++];
+    }
+    out[o] = 0;
+    return out;
+}
+
 /* External (camera/video) textures: ANGLE over Metal has no OES_EGL_image_external, so a shader declaring one does not compile,
  * and Flutter's Impeller then draws nothing at all (it builds every pipeline at start). The extension lines go and samplerExternalOES
  * becomes sampler2D, which texture()/texture2D() take as well; games rarely sample a real external image. NULL: nothing to change. */
@@ -200,6 +238,8 @@ static void w_glShaderSource(unsigned sh, int count, const char *const *str, con
     if (!getiv && a_eglGetProcAddress) getiv = a_eglGetProcAddress("glGetShaderiv");
     int type = 0; if (getiv) getiv(sh, 0x8B4F /* GL_SHADER_TYPE */, &type);
     char *down = es31_downgrade(cat, k, type == 0x8B31 /* GL_VERTEX_SHADER */, rec, &nrec);
+    char *tb = es31_texbuf_rewrite(down);
+    if (tb) { free(down); down = tb; }
     /* Unity's 3.1 shaders give uniforms explicit locations (UNITY_LOCATION(x) -> layout(location = x)), which ES 3.0 refuses
      * on anything but inputs and outputs; its own switch turns them off. */
     /* Unity gives explicit locations only to samplers, and the location is the texture unit: each becomes a binding, set after link. */
@@ -293,8 +333,11 @@ static void w_glLinkProgram(unsigned prog)
 static void (*r_glGetIntegerv)(unsigned, int *);
 static void w_glGetIntegerv(unsigned pname, int *data)
 {
+    /* Unreal rounds each particle system's place in a shared buffer up to a multiple of this: with 0 they all land on the first. The largest texel. */
+    if (g_es31_shim && pname == 0x919F /* GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT */ && data) { *data = 16; return; }
     if (g_es31_shim && data) *data = 0;   /* a 3.1-only limit is an error on the 3.0 context, which writes nothing */
     r_glGetIntegerv(pname, data);
+    if (g_es31_shim && pname == 0x8C2B /* GL_MAX_TEXTURE_BUFFER_SIZE */ && data) *data = ES31_TB_W * 16384;
     /* Unreal sizes its compute uniform buffer from this and writes to it even so: 0 is a heap overflow. What the other stages have. */
     if (g_es31_shim && pname == 0x8263 /* GL_MAX_COMPUTE_UNIFORM_COMPONENTS */ && data && *data < 1024) *data = 4096;
     if (g_es31_shim && pname == 0x821C /* GL_MINOR_VERSION */ && data && *data == 0) *data = g_es3_minor;
@@ -344,14 +387,37 @@ static void w_glBindBufferBase(unsigned target, unsigned index, unsigned buffer)
     r_glBindBufferBase(target, index, buffer);
 }
 
-/* The other calls that name the storage target: it is the uniform one here. */
-#define ES31_STORAGE(t) ((t) == 0x90D2 ? 0x8A11u : (t))
+/* The other calls that name the storage target: it is the uniform one here. The buffer-texture target is GL_COPY_READ_BUFFER. */
+#define ES31_STORAGE(t) ((t) == 0x90D2 ? 0x8A11u : (t) == 0x8C2A ? 0x8F36u : (t))
+
+/* A count per buffer (ids share one past ES31_GENS, which costs a needless copy) of the writes to it: a buffer texture whose
+ * buffer has been written since it was filled is filled again before the next draw. */
+#define ES31_GENS 65536
+static atomic_uint g_es31_gen[ES31_GENS];
+static atomic_bool g_es31_tb_used;
+static void es31_buffer_written(unsigned t)
+{
+    if (!g_es31_shim || !g_es31_tb_used) return;           /* a buffer texture is always filled once whatever the count */
+    unsigned q = t == 0x8892 ? 0x8894 : t == 0x8893 ? 0x8895 : t == 0x88EB ? 0x88ED : t == 0x88EC ? 0x88EF : t == 0x8A11 ? 0x8A28 : t == 0x8C8E ? 0x8C8F : t;
+    int b = 0; a_glGetIntegerv(q, &b);
+    if (b) atomic_fetch_add(&g_es31_gen[(unsigned)b % ES31_GENS], 1);
+}
+static unsigned char (*r_glUnmapBuffer)(unsigned);
+static unsigned char w_glUnmapBuffer(unsigned t) { if (g_es31_shim) t = ES31_STORAGE(t); unsigned char ok = r_glUnmapBuffer(t); es31_buffer_written(t); return ok; }
+static void *(*r_glMapBufferRange)(unsigned, long, long, unsigned);
+static void *w_glMapBufferRange(unsigned t, long o, long n, unsigned a) { return r_glMapBufferRange(g_es31_shim ? ES31_STORAGE(t) : t, o, n, a); }
+static void (*r_glCopyBufferSubData)(unsigned, unsigned, long, long, long);
+static void w_glCopyBufferSubData(unsigned from, unsigned to, long a, long b, long n)
+{
+    if (g_es31_shim) { from = ES31_STORAGE(from); to = ES31_STORAGE(to); }
+    r_glCopyBufferSubData(from, to, a, b, n); es31_buffer_written(to);
+}
 static void (*r_glBindBuffer)(unsigned, unsigned);
 static void w_glBindBuffer(unsigned t, unsigned b) { es31_note_storage("glBindBuffer", t); r_glBindBuffer(g_es31_shim ? ES31_STORAGE(t) : t, b); }
 static void (*r_glBufferData)(unsigned, long, const void *, unsigned);
-static void w_glBufferData(unsigned t, long n, const void *d, unsigned u) { es31_note_storage("glBufferData", t); r_glBufferData(g_es31_shim ? ES31_STORAGE(t) : t, n, d, u); }
+static void w_glBufferData(unsigned t, long n, const void *d, unsigned u) { es31_note_storage("glBufferData", t); if (g_es31_shim) t = ES31_STORAGE(t); r_glBufferData(t, n, d, u); es31_buffer_written(t); }
 static void (*r_glBufferSubData)(unsigned, long, long, const void *);
-static void w_glBufferSubData(unsigned t, long o, long n, const void *d) { es31_note_storage("glBufferSubData", t); r_glBufferSubData(g_es31_shim ? ES31_STORAGE(t) : t, o, n, d); }
+static void w_glBufferSubData(unsigned t, long o, long n, const void *d) { es31_note_storage("glBufferSubData", t); if (g_es31_shim) t = ES31_STORAGE(t); r_glBufferSubData(t, o, n, d); es31_buffer_written(t); }
 static void (*r_glBindBufferRange)(unsigned, unsigned, unsigned, long, long);
 static void w_glBindBufferRange(unsigned t, unsigned i, unsigned b, long o, long n)
 {
@@ -512,6 +578,7 @@ typedef struct {
     struct { int size; unsigned type, rel, binding; bool norm, integer; } a[ES31_VA];
     struct { unsigned buffer, divisor; long offset; int stride; } b[ES31_VA];
     unsigned dirty;                                         /* attributes whose pointer is out of date */
+    unsigned unit, tb[32], sampler[32], tb_units;           /* the active unit; each unit's buffer texture and sampler object; the units that have one */
 } es31_va;
 static es31_va *es31_va_get(void)
 {
@@ -566,9 +633,121 @@ static void (*r_glVertexAttribIFormat)(unsigned, int, unsigned, unsigned);
 static void w_glVertexAttribIFormat(unsigned a, int size, unsigned type, unsigned rel)
 { if (!es31_va_format(a, size, type, false, true, rel)) r_glVertexAttribIFormat(a, size, type, rel); }
 
+/* Buffer textures: the 2D texture standing for each, and what it holds. */
+static struct { unsigned buffer, ifmt, seen; long off, size; int w, h; } *g_es31_tb;   /* by texture id, under g_es31_mu */
+static unsigned g_es31_ntb;
+static const struct { unsigned ifmt, fmt, type; int bpp; } k_es31_tbf[] = {
+    { 0x8229, 0x1903, 0x1401, 1 }, { 0x822D, 0x1903, 0x140B, 2 }, { 0x822E, 0x1903, 0x1406, 4 },                                  /* R8 R16F R32F */
+    { 0x8231, 0x8D94, 0x1400, 1 }, { 0x8232, 0x8D94, 0x1401, 1 }, { 0x8233, 0x8D94, 0x1402, 2 }, { 0x8234, 0x8D94, 0x1403, 2 },   /* R8I R8UI R16I R16UI */
+    { 0x8235, 0x8D94, 0x1404, 4 }, { 0x8236, 0x8D94, 0x1405, 4 },                                                                 /* R32I R32UI */
+    { 0x822B, 0x8227, 0x1401, 2 }, { 0x822F, 0x8227, 0x140B, 4 }, { 0x8230, 0x8227, 0x1406, 8 },                                  /* RG8 RG16F RG32F */
+    { 0x8237, 0x8228, 0x1400, 2 }, { 0x8238, 0x8228, 0x1401, 2 }, { 0x8239, 0x8228, 0x1402, 4 }, { 0x823A, 0x8228, 0x1403, 4 },   /* RG8I RG8UI RG16I RG16UI */
+    { 0x823B, 0x8228, 0x1404, 8 }, { 0x823C, 0x8228, 0x1405, 8 },                                                                 /* RG32I RG32UI */
+    { 0x8058, 0x1908, 0x1401, 4 }, { 0x8F97, 0x1908, 0x1400, 4 }, { 0x881A, 0x1908, 0x140B, 8 }, { 0x8814, 0x1908, 0x1406, 16 },  /* RGBA8 RGBA8_SNORM RGBA16F RGBA32F */
+    { 0x8D8E, 0x8D99, 0x1400, 4 }, { 0x8D7C, 0x8D99, 0x1401, 4 }, { 0x8D88, 0x8D99, 0x1402, 8 }, { 0x8D76, 0x8D99, 0x1403, 8 },   /* RGBA8I RGBA8UI RGBA16I RGBA16UI */
+    { 0x8D82, 0x8D99, 0x1404, 16 }, { 0x8D70, 0x8D99, 0x1405, 16 },                                                               /* RGBA32I RGBA32UI */
+};
+static struct {
+    void (*active)(unsigned), (*bind)(unsigned, unsigned), (*bindbuf)(unsigned, unsigned), (*sampler)(unsigned, unsigned), (*store)(unsigned, int),
+         (*param)(unsigned, unsigned, int), (*bufparam)(unsigned, unsigned, int *),
+         (*image)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *),
+         (*sub)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+} TB;
+static bool es31_tb_ready(void)
+{
+    if (!TB.sub && a_eglGetProcAddress) {
+        TB.active = a_eglGetProcAddress("glActiveTexture"); TB.bind = a_eglGetProcAddress("glBindTexture"); TB.bindbuf = a_eglGetProcAddress("glBindBuffer");
+        TB.sampler = a_eglGetProcAddress("glBindSampler"); TB.store = a_eglGetProcAddress("glPixelStorei"); TB.param = a_eglGetProcAddress("glTexParameteri");
+        TB.bufparam = a_eglGetProcAddress("glGetBufferParameteriv"); TB.image = a_eglGetProcAddress("glTexImage2D"); TB.sub = a_eglGetProcAddress("glTexSubImage2D");
+    }
+    return TB.sub != NULL;
+}
+
+static void (*r_glActiveTexture)(unsigned);
+static void w_glActiveTexture(unsigned u) { es31_va *v = g_es31_shim ? es31_va_get() : NULL; if (v) v->unit = u - 0x84C0; r_glActiveTexture(u); }
+static void (*r_glBindSampler)(unsigned, unsigned);
+static void w_glBindSampler(unsigned u, unsigned s)
+{
+    es31_va *v = g_es31_shim && u < 32 ? es31_va_get() : NULL;
+    if (v) { v->sampler[u] = s; if (v->tb[u]) s = 0; }      /* a filtering sampler would make a float or integer texture read as nothing */
+    r_glBindSampler(u, s);
+}
+static void (*r_glBindTexture)(unsigned, unsigned);
+static void w_glBindTexture(unsigned t, unsigned id)
+{
+    es31_va *v = g_es31_shim ? es31_va_get() : NULL;
+    if (v && v->unit < 32 && (t == 0x8C2A /* GL_TEXTURE_BUFFER */ || (t == 0x0DE1 && v->tb[v->unit])) && es31_tb_ready()) {
+        unsigned u = v->unit, now = t == 0x8C2A ? id : 0;
+        if (!now != !v->tb[u]) TB.sampler(u, now ? 0 : v->sampler[u]);
+        v->tb[u] = now; v->tb_units = now ? v->tb_units | 1u << u : v->tb_units & ~(1u << u);
+        t = 0x0DE1 /* GL_TEXTURE_2D */;
+    }
+    r_glBindTexture(t, id);
+}
+static void es31_tex_buffer(unsigned ifmt, unsigned buffer, long off, long size)
+{
+    es31_va *v = es31_va_get();
+    unsigned id = v && v->unit < 32 ? v->tb[v->unit] : 0;
+    if (!id || id >= 1u << 24 || !es31_tb_ready()) return;
+    TB.param(0x0DE1, 0x2801 /* GL_TEXTURE_MIN_FILTER */, 0x2600 /* GL_NEAREST */); TB.param(0x0DE1, 0x2800 /* GL_TEXTURE_MAG_FILTER */, 0x2600);
+    pthread_mutex_lock(&g_es31_mu);
+    if (id >= g_es31_ntb) {
+        unsigned n = id * 2 + 1024; void *more = realloc(g_es31_tb, n * sizeof(*g_es31_tb));
+        if (!more) { pthread_mutex_unlock(&g_es31_mu); return; }
+        g_es31_tb = more; memset(g_es31_tb + g_es31_ntb, 0, (n - g_es31_ntb) * sizeof(*g_es31_tb)); g_es31_ntb = n;
+    }
+    g_es31_tb_used = true;
+    memset(&g_es31_tb[id], 0, sizeof(*g_es31_tb));
+    g_es31_tb[id].buffer = buffer; g_es31_tb[id].ifmt = ifmt; g_es31_tb[id].off = off; g_es31_tb[id].size = size;
+    pthread_mutex_unlock(&g_es31_mu);
+}
+static void w_glTexBuffer(unsigned t, unsigned ifmt, unsigned buffer) { (void)t; es31_tex_buffer(ifmt, buffer, 0, 0); }
+static void w_glTexBufferRange(unsigned t, unsigned ifmt, unsigned buffer, long off, long size) { (void)t; es31_tex_buffer(ifmt, buffer, off, size); }
+
+/* Before a draw: the buffer textures in use whose buffer was written are filled from it, on the GPU's side (the buffer is the unpack buffer).
+ * shortcut: the whole buffer each time, note the written ranges if a game streams into a large one every frame. */
+static void es31_tb_flush(es31_va *v)
+{
+    static const unsigned k_store[] = { 0x0CF5 /* ALIGNMENT */, 0x0CF2 /* ROW_LENGTH */, 0x0CF3 /* SKIP_ROWS */, 0x0CF4 /* SKIP_PIXELS */ };
+    int was[4], pbo = 0; bool begun = false;
+    pthread_mutex_lock(&g_es31_mu);
+    for (unsigned m = v->tb_units; m; m &= m - 1) {
+        unsigned u = (unsigned)__builtin_ctz(m), id = v->tb[u];
+        if (id >= g_es31_ntb || !g_es31_tb[id].buffer) continue;
+        typeof(g_es31_tb) e = &g_es31_tb[id];
+        unsigned gen = atomic_load(&g_es31_gen[e->buffer % ES31_GENS]);
+        if (e->w && e->seen == gen) continue;
+        size_t f = 0; while (f < sizeof(k_es31_tbf) / sizeof(k_es31_tbf[0]) && k_es31_tbf[f].ifmt != e->ifmt) f++;
+        if (f == sizeof(k_es31_tbf) / sizeof(k_es31_tbf[0])) { tl_log_line("es31: no buffer texture of format 0x%x", e->ifmt); e->buffer = 0; continue; }
+        if (!begun) {
+            begun = true; a_glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &pbo);
+            for (int i = 0; i < 4; i++) { was[i] = 0; a_glGetIntegerv(k_store[i], &was[i]); TB.store(k_store[i], i == 0); }
+        }
+        TB.active(0x84C0 + u);
+        TB.bindbuf(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, e->buffer);
+        int bytes = 0; TB.bufparam(0x88EC, 0x8764 /* GL_BUFFER_SIZE */, &bytes);
+        long have = bytes - e->off; if (e->size && e->size < have) have = e->size;
+        long n = have / k_es31_tbf[f].bpp; if (n > (long)ES31_TB_W * 16384) n = (long)ES31_TB_W * 16384;
+        e->seen = gen;
+        if (n <= 0) continue;
+        int w = n < ES31_TB_W ? (int)n : ES31_TB_W, h = (int)((n + ES31_TB_W - 1) / ES31_TB_W), full = (int)(n / w), rest = (int)(n % w);
+        if (w != e->w || h != e->h) {
+            TB.bindbuf(0x88EC, 0); TB.image(0x0DE1, 0, (int)e->ifmt, w, h, 0, k_es31_tbf[f].fmt, k_es31_tbf[f].type, NULL); TB.bindbuf(0x88EC, e->buffer);
+            e->w = w; e->h = h;
+        }
+        TB.sub(0x0DE1, 0, 0, 0, w, full, k_es31_tbf[f].fmt, k_es31_tbf[f].type, (const void *)e->off);
+        if (rest) TB.sub(0x0DE1, 0, 0, full, rest, 1, k_es31_tbf[f].fmt, k_es31_tbf[f].type, (const void *)(e->off + (long)full * w * k_es31_tbf[f].bpp));
+    }
+    pthread_mutex_unlock(&g_es31_mu);
+    if (!begun) return;
+    for (int i = 0; i < 4; i++) TB.store(k_store[i], was[i]);
+    TB.bindbuf(0x88EC, (unsigned)pbo); TB.active(0x84C0 + v->unit);
+}
+
 static void es31_va_flush(void)
 {
     es31_va *v = g_es31_shim ? es31_va_get() : NULL;
+    if (v && v->tb_units) es31_tb_flush(v);
     if (!v || !v->dirty) return;
     static void (*bind)(unsigned, unsigned), (*ptr)(unsigned, int, unsigned, unsigned, int, const void *),
                 (*iptr)(unsigned, int, unsigned, int, const void *), (*divisor)(unsigned, unsigned);

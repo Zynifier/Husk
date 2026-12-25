@@ -639,7 +639,7 @@ static const struct { const char *name; void *wrap; void **real; } k_adapt[] = {
     ADAPT(glUniformMatrix3fv), ADAPT(glUniformMatrix4fv), ADAPT(glSampleCoverage), ADAPT(glGetString), ADAPT(glGetStringi), ADAPT(glCompileShader), ADAPT(glShaderSource), ADAPT(glAttachShader), ADAPT(glLinkProgram), ADAPT(glGetIntegerv), ADAPT(glBindBufferBase), ADAPT(glBindBuffer), ADAPT(glBufferData), ADAPT(glBufferSubData), ADAPT(glBindBufferRange),
     ADAPT(glGetProgramInterfaceiv), ADAPT(glGetProgramResourceIndex), ADAPT(glGetProgramResourceName), ADAPT(glGetProgramResourceiv), ADAPT(glGetIntegeri_v),
     ADAPT(glBindVertexBuffer), ADAPT(glVertexBindingDivisor), ADAPT(glVertexAttribBinding), ADAPT(glVertexAttribFormat), ADAPT(glVertexAttribIFormat),
-    ADAPT(glCreateShader),
+    ADAPT(glCreateShader), ADAPT(glUnmapBuffer), ADAPT(glMapBufferRange), ADAPT(glCopyBufferSubData), ADAPT(glActiveTexture), ADAPT(glBindTexture), ADAPT(glBindSampler),
     ADAPT(glDrawArrays), ADAPT(glDrawElements), ADAPT(glDrawArraysInstanced), ADAPT(glDrawElementsInstanced),
     ADAPT(eglClientWaitSyncKHR), ADAPT(eglDestroySyncKHR), ADAPT(eglGetSyncAttribKHR), ADAPT(eglClientWaitSync), ADAPT(eglDestroySync),
 };
@@ -782,7 +782,6 @@ static const char *const k_noop_names[] = {
 /* ES 3.1 entry points an ES 3.0 context cannot honour. Under the 3.1 shim a game that asks for them is handed an empty function,
  * so that setup which merely creates the objects goes through; whatever really depends on them draws nothing. */
 static const char *const k_es31_stub_names[] = {
-    "glTexBufferEXT", "glTexBufferOES", "glTexBuffer", "glTexBufferRangeEXT", "glTexBufferRangeOES", "glTexBufferRange",
     "glBindImageTexture", "glDispatchCompute", "glDispatchComputeIndirect", "glMemoryBarrier", "glMemoryBarrierByRegion",
     "glFramebufferParameteri", "glGetFramebufferParameteriv", "glTexStorage2DMultisample", NULL
 };
@@ -799,6 +798,7 @@ void *tl_egl_resolve(const char *name)
 static void *egl_resolve(const char *name)
 {
     for (int i = 0; k_noop_names[i]; i++) if (!strcmp(k_noop_names[i], name)) return (void *)w_gl_noop;
+    if (g_es31_shim && !strncmp(name, "glTexBuffer", 11)) return strncmp(name + 11, "Range", 5) ? (void *)w_glTexBuffer : (void *)w_glTexBufferRange;
     if (g_es31_shim) for (int i = 0; k_es31_stub_names[i]; i++) if (!strcmp(k_es31_stub_names[i], name)) {
         void *real = E.ready && a_eglGetProcAddress ? a_eglGetProcAddress(name) : NULL;
         if (real) break;
