@@ -169,6 +169,21 @@ static char *es31_texbuf_rewrite(const char *src)
     return out;
 }
 
+/*
+ * Unreal draws a masked mesh (a character) twice, depth alone and then colour where the depth is equal. Metal's compiler may round the position
+ * differently in the two shaders, and the pixels where it did are lost: said to be invariant, it is worked out alike. NULL: nothing to change.
+ */
+static char *es31_invariant(const char *src)
+{
+    const char *m = src;
+    while ((m = strstr(m, "void main(")) && m > src && es31_ident(m[-1])) m++;
+    const char *p = strstr(src, "gl_Position");
+    if (!m || !p || p < m) return NULL;                     /* it must be said before the first use; one before main() may be saying it */
+    char *out = malloc(strlen(src) + 32); size_t at = (size_t)(m - src);
+    memcpy(out, src, at); sprintf(out + at, "invariant gl_Position;\n%s", m);
+    return out;
+}
+
 /* External (camera/video) textures: ANGLE over Metal has no OES_EGL_image_external, so a shader declaring one does not compile,
  * and Flutter's Impeller then draws nothing at all (it builds every pipeline at start). The extension lines go and samplerExternalOES
  * becomes sampler2D, which texture()/texture2D() take as well; games rarely sample a real external image. NULL: nothing to change. */
@@ -240,6 +255,8 @@ static void w_glShaderSource(unsigned sh, int count, const char *const *str, con
     char *down = es31_downgrade(cat, k, type == 0x8B31 /* GL_VERTEX_SHADER */, rec, &nrec);
     char *tb = es31_texbuf_rewrite(down);
     if (tb) { free(down); down = tb; }
+    char *inv = type == 0x8B31 /* GL_VERTEX_SHADER */ ? es31_invariant(down) : NULL;
+    if (inv) { free(down); down = inv; }
     /* Unity's 3.1 shaders give uniforms explicit locations (UNITY_LOCATION(x) -> layout(location = x)), which ES 3.0 refuses
      * on anything but inputs and outputs; its own switch turns them off. */
     /* Unity gives explicit locations only to samplers, and the location is the texture unit: each becomes a binding, set after link. */
