@@ -153,6 +153,25 @@ static void GA_initHMDs(tl_jcall *c)
     else tl_log_line("ue4: nativeInitHMDs is not provided by libUE4");
 }
 
+/* The engine's web login: the app shows the page and gives back the address it was sent to, or NULL when the user closed it. */
+static void (*g_auth_handler)(const char *url, const char *scheme);
+void husk_ue4_set_auth_handler(void (*handler)(const char *url, const char *scheme)) { g_auth_handler = handler; }
+void husk_ue4_auth_response(const char *redirect)
+{
+    tl_lib *lib = tl_ld_find_lib("libUE4.so");
+    void (*fn)(void *, void *, void *) = lib ? (void (*)(void *, void *, void *))tl_ld_sym(lib, "Java_com_epicgames_ue4_GameActivity_handleAuthSessionResponse") : NULL;
+    tl_log_line("ue4: the login page %s", redirect ? "came back to the game" : "was closed");       /* never the address: it holds the login code */
+    if (fn) fn(tl_jni_env(), U.activity, tl_jni_new_string(redirect ? redirect : ""));
+}
+static void GA_startAuth(tl_jcall *c)
+{
+    const char *url = S(c->args[0].l);
+    bool web = !strncmp(url, "https://", 8);
+    tl_log_line("ue4: the game asks for its login page%s", !web ? ", which is not an https address" : g_auth_handler ? "" : ", which nothing here can show");
+    if (web && g_auth_handler) g_auth_handler(url, U.pkg);
+    else husk_ue4_auth_response(NULL);
+}
+
 /* com.epicgames.mobile.eossdk.EOSSDK: the statics Epic Online Services' native library calls while it starts */
 #define EOS "com/epicgames/mobile/eossdk/EOSSDK"
 static void EOS_void(tl_jcall *c) { (void)c; }
@@ -210,6 +229,7 @@ static const tl_jhle k_hle[] = {
     M_(CLS, "Get", "()Lcom/epicgames/ue4/GameActivity;", GA_get),
     M_(CLS, "AndroidThunkJava_ForceQuit", "()V", GA_forceQuit),
     M_(CLS, "AndroidThunkJava_InitHMDs", "()V", GA_initHMDs),
+    M_(CLS, "AndroidThunkJava_StartAuthSession", "(Ljava/lang/String;)V", GA_startAuth),
     M_("android/app/ActivityThread", "currentActivityThread", "()Landroid/app/ActivityThread;", AT_current),
     M_("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", EOS_context),
     M_("android/app/ActivityThread", "getApplication", "()Landroid/app/Application;", EOS_context),

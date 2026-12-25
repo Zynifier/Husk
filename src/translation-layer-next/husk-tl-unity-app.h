@@ -56,6 +56,10 @@ bool husk_godot_launch(const char *apk, const char *data_dir, void *metal_layer,
 bool husk_gta_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,
                      const char *angle_dylib, const char *ca_bundle);
 void husk_ue4_set_vulkan(const char *dylib);
+/* The game's web login. The handler is called on a game thread with the page and the scheme its last redirect uses; answer once, on the
+ * main thread, with that redirect, or NULL if the user closed the page. */
+void husk_ue4_set_auth_handler(void (*handler)(const char *url, const char *scheme));
+void husk_ue4_auth_response(const char *redirect);
 
 /* Flutter apps (libflutter.so): the engine and the app's Dart run natively; Impeller draws through ANGLE. */
 bool husk_flutter_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,

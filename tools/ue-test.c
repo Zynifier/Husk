@@ -180,13 +180,16 @@ static void do_swipe(float x1, float y1, float x2, float y2, long ms)
     for (int i = 1; i <= steps; i++) { sleep_ms(ms / steps); tl_na_touch(1, 0, x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps); }
     tl_na_touch(2, 0, x2, y2);
 }
+/* TL_LOGIN names a program that opens a web login (page, scheme, control pipe) and answers with "auth <redirect>" through the pipe. */
+void husk_ue4_set_auth_handler(void (*handler)(const char *url, const char *scheme)); void husk_ue4_auth_response(const char *redirect);
+static void open_login(const char *url, const char *scheme) { if (!fork()) { execl(getenv("TL_LOGIN"), "login", url, scheme, getenv("TL_CTL"), (char *)NULL); _exit(1); } }
 static void *control_thread(void *arg)
 {
     const char *path = arg;
     for (;;) {
         FILE *f = fopen(path, "r");
         if (!f) { sleep_ms(200); continue; }
-        char line[512];
+        char line[4096];
         while (fgets(line, sizeof(line), f)) {
             float a, b, c, d; long ms; char p[400];
             if (sscanf(line, "tap %f %f", &a, &b) == 2) { tl_na_touch(0, 0, a, b); sleep_ms(80); tl_na_touch(2, 0, a, b); }
@@ -208,6 +211,7 @@ static void *control_thread(void *arg)
                 unsigned btn = 0; tl_pad_state st = { 0 };
                 if (sscanf(line + 4, "%x %f %f %f %f %f %f", &btn, &st.lx, &st.ly, &st.rx, &st.ry, &st.lt, &st.rt) >= 1) { st.buttons = btn; tl_pad_update(0, &st); }
             }
+            else if (!strncmp(line, "auth", 4)) { line[strcspn(line, "\n")] = 0; husk_ue4_auth_response(line[4] ? line + 5 : NULL); }
             else if (!strncmp(line, "pause", 5)) tl_na_set_paused(true);
             else if (!strncmp(line, "resume", 6)) tl_na_set_paused(false);
             else if (!strncmp(line, "quit", 4)) { fprintf(stderr, "ctl: quit\n"); fflush(stderr); _exit(0); }
@@ -424,6 +428,7 @@ int main(int argc, char **argv)
     if (getenv("TL_PROBE")) install_probes(getenv("TL_PROBE"));
     if (getenv("TL_EOS_PROBE")) { tl_lib *L = tl_ld_find_lib("libEOSSDK.so"); uintptr_t a = L ? (uintptr_t)tl_ld_sym(L, "EOS_Initialize") : 0; if (!a || !tl_ld_probe(L, a - lib_bias("libEOSSDK.so"), eos_init_probe)) fprintf(stderr, "EOS probe failed\n"); { uintptr_t pc = L ? (uintptr_t)tl_ld_sym(L, "EOS_Platform_Create") : 0; if (!pc || !tl_ld_probe(L, pc - lib_bias("libEOSSDK.so"), eos_platform_probe)) fprintf(stderr, "EOS platform probe failed\n"); } tl_lib *U = tl_ld_find_lib("libUE4.so"); if (U && !tl_ld_probe(U, 0x7347c2c, eos_result_probe)) fprintf(stderr, "EOS result probe failed\n"); }
     if (!tl_na_run()) { fprintf(stderr, "ue4: run failed\n"); return 1; }
+    if (getenv("TL_CTL") && getenv("TL_LOGIN")) husk_ue4_set_auth_handler(open_login);
     if (getenv("TL_CTL")) { static pthread_t ct; pthread_create(&ct, NULL, control_thread, getenv("TL_CTL")); }
     if (getenv("TL_PROF")) { pthread_t st; pthread_create(&st, NULL, profiler, getenv("TL_PROF")); }
     if (getenv("TL_SAMPLE")) { pthread_t st; pthread_create(&st, NULL, sampler, (void *)(intptr_t)atoi(getenv("TL_SAMPLE"))); }
