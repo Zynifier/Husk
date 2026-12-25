@@ -782,7 +782,7 @@ static const char *const k_noop_names[] = {
 /* ES 3.1 entry points an ES 3.0 context cannot honour. Under the 3.1 shim a game that asks for them is handed an empty function,
  * so that setup which merely creates the objects goes through; whatever really depends on them draws nothing. */
 static const char *const k_es31_stub_names[] = {
-    "glBindImageTexture", "glDispatchCompute", "glDispatchComputeIndirect", "glMemoryBarrier", "glMemoryBarrierByRegion",
+    "glDispatchComputeIndirect", "glMemoryBarrier", "glMemoryBarrierByRegion",
     "glFramebufferParameteri", "glGetFramebufferParameteriv", "glTexStorage2DMultisample", NULL
 };
 
@@ -799,6 +799,8 @@ static void *egl_resolve(const char *name)
 {
     for (int i = 0; k_noop_names[i]; i++) if (!strcmp(k_noop_names[i], name)) return (void *)w_gl_noop;
     if (g_es31_shim && !strncmp(name, "glTexBuffer", 11)) return strncmp(name + 11, "Range", 5) ? (void *)w_glTexBuffer : (void *)w_glTexBufferRange;
+    if (g_es31_shim && !strcmp(name, "glDispatchCompute")) return (void *)w_glDispatchCompute;
+    if (g_es31_shim && !strcmp(name, "glBindImageTexture")) return (void *)w_glBindImageTexture;
     if (g_es31_shim) for (int i = 0; k_es31_stub_names[i]; i++) if (!strcmp(k_es31_stub_names[i], name)) {
         void *real = E.ready && a_eglGetProcAddress ? a_eglGetProcAddress(name) : NULL;
         if (real) break;

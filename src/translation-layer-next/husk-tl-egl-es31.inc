@@ -16,7 +16,7 @@ typedef struct { char name[72]; int binding; bool block; } es31_bind;
 #define ES31_SHADERS 1024
 #define ES31_BINDS 32
 #define ES31_ATTACHED 2048
-static struct { unsigned shader; bool compute; int n; es31_bind b[ES31_BINDS]; } g_es31_sh[ES31_SHADERS];
+static struct { unsigned shader; bool compute; const char *caught; char *pixels; int n; es31_bind b[ES31_BINDS]; } g_es31_sh[ES31_SHADERS];
 static struct { unsigned prog, shader; } g_es31_att[ES31_ATTACHED];
 static int g_es31_natt;
 static pthread_mutex_t g_es31_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -208,7 +208,98 @@ static char *oes_external_rewrite(const char *src)
     return out;
 }
 
-/* A compute shader is made an empty vertex shader, as Unreal ends the game over a program that does not link (w_glLinkProgram adds the
+/*
+ * Compute on a 3.0 context: a vertex shader whose output is caught by transform feedback can write a buffer too. That does for the ones Unreal's
+ * phone renderer runs each frame, its automatic exposure: without them the exposure other shaders read is never set. NULL: not one of these forms.
+ *  - one imageStore to a buffer image, a line of invocations: each is a vertex, its value caught in order ("husk_cs");
+ *  - the brightness of the scene, summed through shared memory: a vertex sums a row ("husk_rows"), es31_sum adds the rows.
+ * And its sky's look-up pictures (es31_compute_pixels), without which the sky is black: a pixel each is what a fragment shader does.
+ * shortcut: only these three forms, any other compute shader is still empty (and logged); add forms as games need them.
+ */
+static char *es31_compute(const char *src)
+{
+    if (strstr(src, "shared vec2 SharedLuminance[128]") && strstr(src, "imageAtomicAdd(") && !strstr(src, "imageStore("))
+        return strdup("#version 310 es\nprecision highp float;\nprecision highp int;\nuniform vec4 cu_h[1];\nuniform highp int ci0;\n"
+                      "uniform highp sampler2D cs0;\nuniform highp sampler2D cs1;\nout highp vec4 husk_rows;\n"
+                      "void main()\n{\n vec2 s = vec2(0.0); float y = float(gl_VertexID * 2);\n"
+                      " if (y < cu_h[0].y) for (float x = 0.0; x < cu_h[0].x; x += 2.0) {\n"
+                      "  vec2 p = (vec2(x, y) + 1.0) * cu_h[0].zw; float w = max(textureLod(cs1, p, 0.0).x, 5.0e-02);\n"
+                      "  s += vec2(textureLod(cs0, p, 0.0).x * w, w);\n }\n"
+                      " husk_rows = vec4(s * cu_h[0].z * cu_h[0].w * 4.0, 0.0, 0.0); gl_Position = vec4(float(ci0));\n}\n");
+    const char *st = strstr(src, "imageStore("), *local = strstr(src, "local_size_x"), *img = strstr(src, "imageBuffer");
+    if (!st || strstr(st + 1, "imageStore(") || !local || !strstr(local, "local_size_y = 1,") || !strstr(local, "local_size_z = 1 ") || !img
+        || strstr(img + 1, "imageBuffer") || strstr(src, "shared ") || strstr(src, "barrier(") || strstr(src, "imageLoad(") || strstr(src, "imageAtomic")) return NULL;
+    bool whole = img > src && img[-1] == 'u';
+    if (!strstr(src, whole ? "r32ui" : "rgba32f")) return NULL;
+    size_t n = strlen(src), o = 0; char *out = malloc(n * 2 + 1024);
+    for (size_t i = 0; i < n;) {
+        size_t eol = i; while (src[eol] && src[eol] != '\n') eol++;
+        bool start = i == 0 || src[i - 1] == '\n';
+        if (start && local >= src + i && local < src + eol) { i = eol; continue; }
+        if (start && img >= src + i && img < src + eol) {
+            const char *nm = img + 11; while (*nm == ' ') nm++; int l = 0; while (es31_ident(nm[l])) l++;
+            o += (size_t)sprintf(out + o, "uniform highp int %.*s;\n%s\nvoid husk_store(highp int i, highp int at, highp %s v) { husk_cs = v%s; gl_Position = vec4(float(i)); }", l, nm,
+                                 whole ? "flat out highp uint husk_cs;" : "out highp vec4 husk_cs;", whole ? "uvec4" : "vec4", whole ? ".x" : "");
+            i = eol; continue;
+        }
+        if (!strncmp(src + i, "imageStore(", 11)) { memcpy(out + o, "husk_store(", 11); o += 11; i += 11; continue; }
+        if (!strncmp(src + i, "gl_GlobalInvocationID", 21)) { o += (size_t)sprintf(out + o, "uvec3(uint(gl_VertexID), 0u, 0u)"); i += 21; continue; }
+        out[o++] = src[i++];
+        if (o + 512 > n * 2 + 1024) { free(out); return NULL; }
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* Unreal's distant sky light: 64 invocations add their samples through shared memory and the first stores the average. The same without it, one invocation taking every sample in turn. */
+static char *es31_compute_sky(const char *src)
+{
+    static const char k_mem[] = "shared vec3 GroupSkyLuminanceSamples[64];", k_put[] = "GroupSkyLuminanceSamples[i10].xyz = ", k_main[] = "void main()", k_id[] = "gl_GlobalInvocationID";
+    const char *put = strstr(src, k_put), *end = put ? strstr(put, "memoryBarrierShared();") : NULL, *px = strstr(src, "(vec3(1.562500e-02,1.562500e-02,1.562500e-02)*(GroupSkyLuminanceSamples[i10]+GroupSkyLuminanceSamples[(i10+1)])).xyzx)");
+    if (!strstr(src, k_mem) || !end || !px || px < end || !strstr(src, "local_size_x = 8, local_size_y = 8, local_size_z = 1 ")) return NULL;
+    size_t o = 0; char *out = malloc((size_t)(end - src) + 1024);
+    for (const char *s = src; s < end;) {
+        if (!strncmp(s, k_mem, sizeof(k_mem) - 1)) { o += (size_t)sprintf(out + o, "uvec3 husk_id; vec3 husk_sum;"); s += sizeof(k_mem) - 1; }
+        else if (s == put) { o += (size_t)sprintf(out + o, "husk_sum += "); s += sizeof(k_put) - 1; }
+        else if (!strncmp(s, k_main, sizeof(k_main) - 1)) { o += (size_t)sprintf(out + o, "void husk_one()"); s += sizeof(k_main) - 1; }
+        else if (!strncmp(s, k_id, sizeof(k_id) - 1)) { o += (size_t)sprintf(out + o, "husk_id"); s += sizeof(k_id) - 1; }
+        else out[o++] = *s++;
+    }
+    sprintf(out + o, "}\nvoid main()\n{\n\tif (gl_GlobalInvocationID.x > 0u || gl_GlobalInvocationID.y > 0u) discard;\n\thusk_sum = vec3(0.0);\n"
+                     "\tfor (uint i = 0u; i < 64u; i++) { husk_id = uvec3(i %% 8u, i / 8u, 0u); husk_one(); }\n\timageStore( ci0, ivec2(0), (husk_sum / 64.0).xyzx);\n}\n");
+    return out;
+}
+
+/* One pixel of one float picture per invocation (8x8x1 groups over a 2D one, 4x4x4 over a 3D one), at its own place: the fragment shader for it. */
+static char *es31_compute_pixels(const char *src)
+{
+    char *sky = es31_compute_sky(src); if (sky) { char *px = es31_compute_pixels(sky); free(sky); return px; }
+    const char *img = strstr(src, " image2D "), *local = strstr(src, "local_size_x"); bool deep = !img; if (deep) img = strstr(src, " image3D ");
+    if (!img || !local || !strstr(src, "rgba32f") || strstr(img + 1, " image2D ") || strstr(img + 1, " image3D ") || strstr(src, "imageBuffer") || !strstr(src, "gl_GlobalInvocationID")) return NULL;
+    static const char *const k_not[] = { "shared ", "barrier(", "imageLoad(", "imageAtomic", "gl_LocalInvocation", "gl_WorkGroupID", "gl_GlobalInvocationID+", "gl_GlobalInvocationID.xy+", NULL };
+    for (int i = 0; k_not[i]; i++) if (strstr(src, k_not[i])) return NULL;
+    if (strncmp(local, deep ? "local_size_x = 4, local_size_y = 4, local_size_z = 4 " : "local_size_x = 8, local_size_y = 8, local_size_z = 1 ", 53)) return NULL;
+    size_t n = strlen(src), o = 0, cap = n * 3 + 1024; char *out = malloc(cap);
+    for (size_t i = 0; i < n;) {
+        size_t eol = i; while (src[eol] && src[eol] != '\n') eol++;
+        bool start = i == 0 || src[i - 1] == '\n';
+        if (start && local >= src + i && local < src + eol) { i = eol; continue; }
+        if (start && img >= src + i && img < src + eol) {
+            const char *nm = img + 9; int l = 0; while (es31_ident(nm[l])) l++;
+            o += (size_t)sprintf(out + o, "uniform highp int %.*s;\n%slayout(location = 0) out highp vec4 husk_px;\nvoid husk_store(highp int i, highp %s at, highp vec4 v) { husk_px = i < 0 ? vec4(0.0) : v; }",
+                                 l, nm, deep ? "uniform highp int husk_z;\n" : "", deep ? "ivec3" : "ivec2");
+            i = eol; continue;
+        }
+        if (!strncmp(src + i, "imageStore(", 11)) { memcpy(out + o, "husk_store(", 11); o += 11; i += 11; continue; }
+        if (!strncmp(src + i, "gl_GlobalInvocationID", 21)) { o += (size_t)sprintf(out + o, "uvec3(uvec2(gl_FragCoord.xy), %s)", deep ? "uint(husk_z)" : "0u"); i += 21; continue; }
+        out[o++] = src[i++];
+        if (o + 512 > cap) { free(out); return NULL; }
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* Any other compute shader is made an empty vertex shader, as Unreal ends the game over a program that does not link (w_glLinkProgram adds the
  * fragment one): the program is there and dispatching it does nothing. */
 static unsigned (*r_glCreateShader)(unsigned);
 static unsigned w_glCreateShader(unsigned type)
@@ -218,7 +309,7 @@ static unsigned w_glCreateShader(unsigned type)
     if (!g_es31_shim) return sh;
     pthread_mutex_lock(&g_es31_mu);
     int slot = (int)(sh % ES31_SHADERS);
-    g_es31_sh[slot].shader = sh; g_es31_sh[slot].compute = compute; g_es31_sh[slot].n = 0;
+    g_es31_sh[slot].shader = sh; g_es31_sh[slot].compute = compute; g_es31_sh[slot].caught = NULL; free(g_es31_sh[slot].pixels); g_es31_sh[slot].pixels = NULL; g_es31_sh[slot].n = 0;
     pthread_mutex_unlock(&g_es31_mu);
     return sh;
 }
@@ -234,11 +325,22 @@ static void w_glShaderSource(unsigned sh, int count, const char *const *str, con
     for (int i = 0; i < count; i++) if (str[i]) { size_t l = len && len[i] >= 0 ? (size_t)len[i] : strlen(str[i]); memcpy(cat + k, str[i], l); k += l; }
     cat[k] = 0;
     if (g_es31_shim && es31_is_compute(sh)) {
-        free(cat);
-        static atomic_int said; if (said < 40 && said++ < 40) tl_log_line("es31: a compute shader that is not run: %.60s", str[0] ? str[0] : "");
-        const char *empty = "#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n";
-        r_glShaderSource(sh, 1, &empty, NULL);
-        return;
+        char *cs = es31_compute(cat), *px = cs ? NULL : es31_compute_pixels(cat); free(cat);
+        if (px) {
+            es31_bind none[ES31_BINDS]; int nn = 0; char *fs = es31_downgrade(px, strlen(px), false, none, &nn), *t = es31_texbuf_rewrite(fs); free(px); if (t) { free(fs); fs = t; }
+            pthread_mutex_lock(&g_es31_mu); free(g_es31_sh[sh % ES31_SHADERS].pixels); g_es31_sh[sh % ES31_SHADERS].pixels = fs; pthread_mutex_unlock(&g_es31_mu);   /* w_glLinkProgram adds it */
+            const char *all = "#version 300 es\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n";
+            r_glShaderSource(sh, 1, &all, NULL);
+            return;
+        }
+        if (!cs) {
+            static atomic_int said; if (said < 40 && said++ < 40) tl_log_line("es31: a compute shader that is not run: %.60s", str[0] ? str[0] : "");
+            const char *empty = "#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n";
+            r_glShaderSource(sh, 1, &empty, NULL);
+            return;
+        }
+        cat = cs; k = strlen(cat);
+        pthread_mutex_lock(&g_es31_mu); g_es31_sh[sh % ES31_SHADERS].caught = strstr(cat, "husk_rows") ? "husk_rows" : "husk_cs"; pthread_mutex_unlock(&g_es31_mu);
     }
     char *ext = oes_external_rewrite(cat);
     if (ext) { free(cat); cat = ext; k = strlen(cat); }
@@ -302,19 +404,22 @@ static void (*r_glLinkProgram)(unsigned);
 static void w_glLinkProgram(unsigned prog)
 {
     if (g_es31_shim && a_eglGetProcAddress) {
-        bool compute = false;
+        bool compute = false; const char *caught = NULL; char *pixels = NULL;
         pthread_mutex_lock(&g_es31_mu);
         for (int a = 0; a < g_es31_natt && a < ES31_ATTACHED && !compute; a++)
-            compute = g_es31_att[a].prog == prog && es31_is_compute(g_es31_att[a].shader);
+            if ((compute = g_es31_att[a].prog == prog && es31_is_compute(g_es31_att[a].shader))) {
+                caught = g_es31_sh[g_es31_att[a].shader % ES31_SHADERS].caught; if (g_es31_sh[g_es31_att[a].shader % ES31_SHADERS].pixels) pixels = strdup(g_es31_sh[g_es31_att[a].shader % ES31_SHADERS].pixels);
+            }
         pthread_mutex_unlock(&g_es31_mu);
         if (compute) {
             unsigned (*create)(unsigned) = a_eglGetProcAddress("glCreateShader");
             void (*source)(unsigned, int, const char *const *, const int *) = a_eglGetProcAddress("glShaderSource");
             void (*compile)(unsigned) = a_eglGetProcAddress("glCompileShader"), (*del)(unsigned) = a_eglGetProcAddress("glDeleteShader");
             void (*attach)(unsigned, unsigned) = a_eglGetProcAddress("glAttachShader");
-            const char *empty = "#version 300 es\nvoid main() {}\n";
+            const char *empty = pixels ? pixels : "#version 300 es\nvoid main() {}\n";
             unsigned fs = create(0x8B30 /* GL_FRAGMENT_SHADER */);
-            source(fs, 1, &empty, NULL); compile(fs); attach(prog, fs); del(fs);   /* goes with the program */
+            source(fs, 1, &empty, NULL); compile(fs); attach(prog, fs); del(fs); free(pixels);   /* goes with the program */
+            if (caught) ((void (*)(unsigned, int, const char *const *, unsigned))a_eglGetProcAddress("glTransformFeedbackVaryings"))(prog, 1, &caught, 0x8C8C /* GL_INTERLEAVED_ATTRIBS */);
         }
     }
     es31_prog_changed(prog);
@@ -623,7 +728,7 @@ typedef struct {
     struct { unsigned buffer, divisor; long offset; int stride; } b[ES31_VA];
     unsigned dirty;                                         /* attributes whose pointer is out of date */
     uint64_t in; uint8_t as[ES31_VA]; unsigned prog;        /* the program and its inputs, the kind each was last given as */
-    unsigned unit, tb[32], sampler[32], tb_units;           /* the active unit; each unit's buffer texture and sampler object; the units that have one */
+    unsigned unit, tb[32], sampler[32], tb_units, image[8], level, pfb, cfb, rows, sum; /* image units; for compute: a framebuffer, the rows, their adder; the active unit; each unit's buffer texture and sampler object; the units with one */
 } es31_va;
 static es31_va *es31_va_get(void)
 {
@@ -868,6 +973,105 @@ static void es31_checked(const char *what, int count)
     if (!e || said++ >= 20) return;
     char s[900]; es31_inputs(v, s, sizeof(s));
     tl_log_line("es31: a draw was refused: %s of %d, program %u, error 0x%x, inputs%s", what, count, v->prog, e, s);
+}
+
+/* A compute dispatch (es31_compute): vertices whose output lands in the buffer the program's image is of. */
+static void w_glBindImageTexture(unsigned u, unsigned tex, int level, unsigned char layered, int layer, unsigned access, unsigned fmt)
+{ (void)layered; (void)layer; (void)access; (void)fmt; es31_va *v = es31_va_get(); if (v && u < 8) { v->image[u] = tex; if (!u) v->level = (unsigned)level; } }
+static struct {
+    void (*varying)(unsigned, unsigned, int, int *, int *, unsigned *, char *), (*range)(unsigned, unsigned, unsigned, long, long), (*base)(unsigned, unsigned, unsigned), (*begin)(unsigned), (*end)(void),
+         (*draw)(unsigned, int, int), (*on)(unsigned), (*off)(unsigned), (*fb)(unsigned, unsigned), (*use)(unsigned), (*u1i)(int, int), (*getu)(unsigned, int, unsigned *), (*data)(unsigned, long, const void *, unsigned);
+} C;
+static void es31_catch(unsigned buffer, long off, long size, int vertices)
+{
+    C.range(0x8C8E /* GL_TRANSFORM_FEEDBACK_BUFFER */, 0, buffer, off, size);
+    C.begin(0 /* GL_POINTS */); C.draw(0, 0, vertices); C.end();
+    C.base(0x8C8E, 0, 0); C.fb(0x8C8E, 0);
+    atomic_fetch_add(&g_es31_gen[buffer % ES31_GENS], 1);
+}
+static bool es31_compute_ready(es31_va *v)
+{
+    void *(*p)(const char *) = (void *(*)(const char *))a_eglGetProcAddress;
+    if (!C.varying) {
+        C.range = p("glBindBufferRange"); C.base = p("glBindBufferBase"); C.begin = p("glBeginTransformFeedback"); C.end = p("glEndTransformFeedback"); C.draw = p("glDrawArrays");
+        C.on = p("glEnable"); C.off = p("glDisable"); C.use = p("glUseProgram"); C.u1i = p("glUniform1i"); C.getu = p("glGetUniformuiv"); C.data = p("glBufferData"); C.varying = p("glGetTransformFeedbackVarying");
+    }
+    C.fb = TB.bindbuf;
+    if (v->cfb) return v->sum != 0;
+    void (*gen)(int, unsigned *) = p("glGenFramebuffers"), (*bind)(unsigned, unsigned) = p("glBindFramebuffer"), (*rgen)(int, unsigned *) = p("glGenRenderbuffers"), (*rbind)(unsigned, unsigned) = p("glBindRenderbuffer");
+    void (*rstore)(unsigned, unsigned, int, int) = p("glRenderbufferStorage"), (*att)(unsigned, unsigned, unsigned, unsigned) = p("glFramebufferRenderbuffer"), (*bgen)(int, unsigned *) = p("glGenBuffers");
+    int fb = 0, rb = 0, ub = 0; unsigned r = 0; a_glGetIntegerv(0x8CA6, &fb); a_glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &rb); a_glGetIntegerv(0x8A28 /* GL_UNIFORM_BUFFER_BINDING */, &ub);
+    rgen(1, &r); rbind(0x8D41, r); rstore(0x8D41, 0x8058, 1, 1); rbind(0x8D41, (unsigned)rb);
+    gen(1, &v->cfb); bind(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, v->cfb); att(0x8CA9, 0x8CE0, 0x8D41, r); bind(0x8CA9, (unsigned)fb);
+    bgen(1, &v->rows); C.fb(0x8A11, v->rows); C.data(0x8A11, 1024 * 16, NULL, 0x88EA /* GL_DYNAMIC_COPY */); C.fb(0x8A11, (unsigned)ub);
+    const char *vs = "#version 300 es\nprecision highp float;\nprecision highp int;\nlayout(std140) uniform husk_b { vec4 row[1024]; };\nuniform int n;\nflat out highp uvec2 husk_cs;\n"
+                     "void main() { vec2 s = vec2(0.0); for (int i = 0; i < n; i++) s += row[i].xy; husk_cs = uvec2(s * 1.0e+05); gl_Position = vec4(0.0); }\n", *fs = "#version 300 es\nvoid main() {}\n", *out = "husk_cs";
+    unsigned (*sh)(unsigned) = p("glCreateShader"), (*pr)(void) = p("glCreateProgram"), a = sh(0x8B31), b = sh(0x8B30), g = pr(); void (*src)(unsigned, int, const char *const *, const int *) = p("glShaderSource"), (*comp)(unsigned) = p("glCompileShader");
+    void (*attach)(unsigned, unsigned) = p("glAttachShader"), (*vary)(unsigned, int, const char *const *, unsigned) = p("glTransformFeedbackVaryings"), (*link)(unsigned) = p("glLinkProgram");
+    src(a, 1, &vs, NULL); comp(a); src(b, 1, &fs, NULL); comp(b); attach(g, a); attach(g, b); vary(g, 1, &out, 0x8C8C); link(g);
+    int ok = 0; Q.progiv(g, 0x8B82, &ok); if (ok) v->sum = g; else tl_log_line("es31: the adder for compute did not link");
+    return ok;
+}
+/* A dispatch of es31_compute_pixels' form: drawn over the picture (each layer of a 3D one), whatever the game had set for its own drawing put back. */
+static bool es31_dispatch_pixels(es31_va *v, unsigned x, unsigned y, unsigned z)
+{
+    static void (*gen)(int, unsigned *), (*bind)(unsigned, unsigned), (*tex2)(unsigned, unsigned, unsigned, unsigned, int), (*layer)(unsigned, unsigned, unsigned, int, int), (*view)(int, int, int, int);
+    static void (*mask)(unsigned char, unsigned char, unsigned char, unsigned char); static unsigned (*status)(unsigned); static unsigned char (*is)(unsigned);
+    static const unsigned k_state[] = { 0x0C11 /* SCISSOR_TEST */, 0x0B44 /* CULL_FACE */, 0x0BE2 /* BLEND */ };
+    if (!is) {
+        gen = a_eglGetProcAddress("glGenFramebuffers"); bind = a_eglGetProcAddress("glBindFramebuffer"); tex2 = a_eglGetProcAddress("glFramebufferTexture2D"); layer = a_eglGetProcAddress("glFramebufferTextureLayer");
+        view = a_eglGetProcAddress("glViewport"); mask = a_eglGetProcAddress("glColorMask"); status = a_eglGetProcAddress("glCheckFramebufferStatus"); is = a_eglGetProcAddress("glIsEnabled");
+    }
+    if (!v->image[0]) return false;
+    int at = Q.uniform_loc(v->prog, "husk_z"), fb = 0, vp[4], m[4], g = at >= 0 ? 4 : 8; bool on[3], ok = true;
+    if (v->tb_units) es31_tb_flush(v);
+    a_glGetIntegerv(0x8CA6, &fb); a_glGetIntegerv(0x0BA2, vp); a_glGetIntegerv(0x0C23, m);
+    for (int i = 0; i < 3; i++) if ((on[i] = is(k_state[i]) & 1)) C.off(k_state[i]);
+    if (!v->pfb) gen(1, &v->pfb);
+    bind(0x8CA9, v->pfb); mask(1, 1, 1, 1); view(0, 0, (int)x * g, (int)y * g);
+    for (int i = 0; ok && i < (at >= 0 ? (int)z * g : 1); i++) {
+        if (at >= 0) { layer(0x8CA9, 0x8CE0, v->image[0], (int)v->level, i); C.u1i(at, i); } else tex2(0x8CA9, 0x8CE0, 0x0DE1, v->image[0], (int)v->level);
+        if (status(0x8CA9) != 0x8CD5 /* GL_FRAMEBUFFER_COMPLETE */) { ok = i > 0; break; }     /* fewer layers than the groups cover */
+        C.draw(4 /* GL_TRIANGLES */, 0, 3);
+    }
+    tex2(0x8CA9, 0x8CE0, 0x0DE1, 0, 0); bind(0x8CA9, (unsigned)fb); view(vp[0], vp[1], vp[2], vp[3]); mask((unsigned char)m[0], (unsigned char)m[1], (unsigned char)m[2], (unsigned char)m[3]);
+    for (int i = 0; i < 3; i++) if (on[i]) C.on(k_state[i]);
+    return ok;
+}
+static void w_glDispatchCompute(unsigned x, unsigned y, unsigned z)
+{
+    es31_va *v = es31_va_get(); int n = 0, len = 0, size = 0, bytes = 0, fb = 0, was = 0; unsigned type = 0; char name[32] = ""; static atomic_int said;
+    if (!v || !v->prog || !es31_q() || !es31_tb_ready()) return;
+    Q.progiv(v->prog, 0x8C83 /* GL_TRANSFORM_FEEDBACK_VARYINGS */, &n);
+    if (!n && Q.uniform_loc(v->prog, "ci0") >= 0 && es31_compute_ready(v) && es31_dispatch_pixels(v, x, y, z)) return;
+    unsigned id = v->image[0]; pthread_mutex_lock(&g_es31_mu);
+    unsigned buffer = id < g_es31_ntb ? g_es31_tb[id].buffer : 0; long off = buffer ? g_es31_tb[id].off : 0;
+    pthread_mutex_unlock(&g_es31_mu);
+    if (n != 1 || !buffer || !es31_compute_ready(v)) { if (said < 20 && said++ < 20) tl_log_line("es31: compute program %u (%ux%ux%u) was not run", v->prog, x, y, z); return; }
+    C.varying(v->prog, 0, sizeof(name), &len, &size, &type, name);
+    a_glGetIntegerv(0x8F37 /* GL_COPY_WRITE_BUFFER_BINDING */, &was); C.fb(0x8F37, buffer); TB.bufparam(0x8F37, 0x8764, &bytes); C.fb(0x8F37, (unsigned)was);
+    if (v->tb_units) es31_tb_flush(v);
+    static void (*bindfb)(unsigned, unsigned); if (!bindfb) bindfb = a_eglGetProcAddress("glBindFramebuffer");
+    a_glGetIntegerv(0x8CA6, &fb); bindfb(0x8CA9, v->cfb); C.on(0x8C89 /* GL_RASTERIZER_DISCARD */);
+    if (!strcmp(name, "husk_rows")) {
+        /* shortcut: the sums replace what is in the buffer, and Unreal always clears it first; add to it if a game does not */
+        int rows = y * 16 > 1024 ? 1024 : (int)y * 16, ub = 0, ub0 = 0; void (*geti)(unsigned, unsigned, int *) = a_eglGetProcAddress("glGetIntegeri_v");
+        es31_catch(v->rows, 0, rows * 16l, rows);
+        a_glGetIntegerv(0x8A28, &ub); geti(0x8A28, 0, &ub0);
+        int64_t at = 0, sz = 0; void (*geti64)(unsigned, unsigned, int64_t *) = a_eglGetProcAddress("glGetInteger64i_v"); geti64(0x8A29 /* GL_UNIFORM_BUFFER_START */, 0, &at); geti64(0x8A2A /* GL_UNIFORM_BUFFER_SIZE */, 0, &sz);
+        C.use(v->sum); C.u1i(Q.uniform_loc(v->sum, "n"), rows); C.base(0x8A11, 0, v->rows);
+        if (bytes >= off + 8) es31_catch(buffer, off, 8, 1);
+        if (sz) C.range(0x8A11, 0, (unsigned)ub0, (long)at, (long)sz); else C.base(0x8A11, 0, (unsigned)ub0);
+        C.fb(0x8A11, (unsigned)ub); C.use(v->prog);
+    } else if (type == 0x1405 /* GL_UNSIGNED_INT: Unreal's fill, cu_u[1] the first and cu_u[2] the end */) {
+        unsigned from[4] = { 0 }, end[4] = { 0 }; C.getu(v->prog, Q.uniform_loc(v->prog, "cu_u[1]"), from); C.getu(v->prog, Q.uniform_loc(v->prog, "cu_u[2]"), end);
+        long k = (long)end[0] - from[0], room = (bytes - off) / 4 - (long)from[0]; if (k > 64l * x) k = 64l * x; if (k > room) k = room;
+        if (k > 0) es31_catch(buffer, off + from[0] * 4l, k * 4, (int)k);
+    } else {
+        long k = x, room = (bytes - off) / 16; if (k > room) k = room;
+        if (k > 0) es31_catch(buffer, off, k * 16, (int)k);
+    }
+    C.off(0x8C89); bindfb(0x8CA9, (unsigned)fb);
 }
 
 #define ES31_DRAW(name, count, call) do { \
