@@ -55,7 +55,13 @@ static tl_looper *looper_make(void)
     l->thread = pthread_self();
     return l;
 }
-static void *b_ALooper_prepare(int opts) { (void)opts; if (!t_looper) t_looper = looper_make(); return t_looper; }
+static void *b_ALooper_prepare(int opts)
+{
+    (void)opts;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);   /* a thread with a looper is the app's UI or the game's own: the fast cores */
+    if (!t_looper) t_looper = looper_make();
+    return t_looper;
+}
 static void *b_ALooper_forThread(void) { if (!t_looper && getenv("TL_LOOPER_TRACE")) { char nm[32] = ""; pthread_getname_np(pthread_self(), nm, sizeof(nm)); tl_log_line("looper: ALooper_forThread on '%s', which has none", nm); } return t_looper; }
 static void b_ALooper_acquire(tl_looper *l) { if (l) atomic_fetch_add(&l->refs, 1); }
 static void b_ALooper_release(tl_looper *l) { (void)l; }

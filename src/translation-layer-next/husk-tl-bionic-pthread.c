@@ -481,7 +481,11 @@ static int b_kill(pthread_t t, int sig)
 
 static int b_setname_np(pthread_t t, const char *name)
 {
-    if (pthread_equal(t, pthread_self())) pthread_setname_np(name);
+    if (!pthread_equal(t, pthread_self())) return 0;
+    pthread_setname_np(name);
+    /* Unreal's threads a frame waits for: at the default class iOS may run them on the slow cores, behind the game's background work */
+    if (name && (!strncmp(name, "RenderThread", 12) || !strncmp(name, "RHIThread", 9) || !strncmp(name, "TaskGraphHP", 11) || !strncmp(name, "AudioMi", 7)))
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     return 0;
 }
 
