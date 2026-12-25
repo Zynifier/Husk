@@ -498,7 +498,8 @@ static void w_glCopyImageSubData(unsigned sn, unsigned st, int sl, int sx, int s
 static void (*r_glColorMask)(unsigned, unsigned, unsigned, unsigned);
 static void w_glColorMask(unsigned r, unsigned g, unsigned b, unsigned a) { r_glColorMask(r & 0xff, g & 0xff, b & 0xff, a & 0xff); }
 static void (*r_glDepthMask)(unsigned);
-static void w_glDepthMask(unsigned f) { r_glDepthMask(f & 0xff); }
+static __thread bool t_depth_write = true;
+static void w_glDepthMask(unsigned f) { t_depth_write = f & 0xff; r_glDepthMask(f & 0xff); }
 static void (*r_glVertexAttribPointer)(unsigned, int, unsigned, unsigned, int, const void *);
 static void w_glVertexAttribPointer(unsigned i, int s, unsigned t, unsigned n, int st, const void *p) { r_glVertexAttribPointer(i, s, t, n & 0xff, st, p); }
 static void (*r_glUniformMatrix2fv)(int, int, unsigned, const float *);
@@ -640,7 +641,7 @@ static const struct { const char *name; void *wrap; void **real; } k_adapt[] = {
     ADAPT(glBlitFramebuffer), ADAPT(glTexSubImage3D), ADAPT(glCompressedTexSubImage3D), ADAPT(glCopyImageSubData),
     ADAPT(glTexStorage2D), ADAPT(glTexStorage3D), ADAPT(glDeleteTextures),
     ADAPT(glColorMask), ADAPT(glDepthMask), ADAPT(glVertexAttribPointer), ADAPT(glUniformMatrix2fv),
-    ADAPT(glUniformMatrix3fv), ADAPT(glUniformMatrix4fv), ADAPT(glSampleCoverage), ADAPT(glGetString), ADAPT(glGetStringi), ADAPT(glCompileShader), ADAPT(glShaderSource), ADAPT(glAttachShader), ADAPT(glLinkProgram), ADAPT(glUseProgram), ADAPT(glProgramBinary), ADAPT(glGetIntegerv), ADAPT(glBindBufferBase), ADAPT(glBindBuffer), ADAPT(glBufferData), ADAPT(glBufferSubData), ADAPT(glBindBufferRange),
+    ADAPT(glUniformMatrix3fv), ADAPT(glUniformMatrix4fv), ADAPT(glSampleCoverage), ADAPT(glGetString), ADAPT(glGetStringi), ADAPT(glCompileShader), ADAPT(glShaderSource), ADAPT(glAttachShader), ADAPT(glLinkProgram), ADAPT(glUseProgram), ADAPT(glProgramBinary), ADAPT(glBindFramebuffer), ADAPT(glGetIntegerv), ADAPT(glBindBufferBase), ADAPT(glBindBuffer), ADAPT(glBufferData), ADAPT(glBufferSubData), ADAPT(glBindBufferRange),
     ADAPT(glGetProgramInterfaceiv), ADAPT(glGetProgramResourceIndex), ADAPT(glGetProgramResourceName), ADAPT(glGetProgramResourceiv), ADAPT(glGetIntegeri_v),
     ADAPT(glBindVertexBuffer), ADAPT(glVertexBindingDivisor), ADAPT(glVertexAttribBinding), ADAPT(glVertexAttribFormat), ADAPT(glVertexAttribIFormat),
     ADAPT(glCreateShader), ADAPT(glUnmapBuffer), ADAPT(glMapBufferRange), ADAPT(glCopyBufferSubData), ADAPT(glActiveTexture), ADAPT(glBindTexture), ADAPT(glBindSampler),

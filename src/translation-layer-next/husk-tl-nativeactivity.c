@@ -214,11 +214,11 @@ static void drop_empty_saves(const char *dir, int depth)
 }
 
 /* Shaders saved before GL_MAX_COMPUTE_UNIFORM_COMPONENTS was answered may have been written from a damaged heap, and Unreal ends the game over one
- * that does not load; ones from before es31_invariant lose pixels, and before es31_compute do nothing. They are dropped once; the engine makes them again. */
+ * that does not load; ones from before es31_invariant lose pixels, before es31_compute do nothing, and before es31_depth_copy see no scene behind them. They are dropped once; the engine makes them again. */
 static void drop_old_shaders(const char *data, const char *ext)
 {
     char mark[1200], dir[1200]; struct stat st;
-    snprintf(mark, sizeof(mark), "%s/.shaders-7", data); snprintf(dir, sizeof(dir), "%s/ProgramBinaryCache", ext);
+    snprintf(mark, sizeof(mark), "%s/.shaders-8", data); snprintf(dir, sizeof(dir), "%s/ProgramBinaryCache", ext);
     if (stat(mark, &st) == 0) return;
     DIR *d = opendir(dir); bool ok = true;
     for (struct dirent *e; d && (e = readdir(d)); ) {

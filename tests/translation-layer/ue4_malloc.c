@@ -38,7 +38,7 @@ int main(void)
     snprintf(cache, sizeof(cache), "%s/ProgramBinaryCache", data); snprintf(file, sizeof(file), "%s/GLSL", cache); mkdir(cache, 0755);
     fclose(fopen(file, "w")); drop_old_shaders(data, data); assert(access(file, F_OK) != 0);
     fclose(fopen(file, "w")); drop_old_shaders(data, data); assert(access(file, F_OK) == 0);
-    snprintf(cmd, sizeof(cmd), "%s/.shaders-7", data); unlink(cmd); unlink(file); rmdir(cache); rmdir(data);
+    snprintf(cmd, sizeof(cmd), "%s/.shaders-8", data); unlink(cmd); unlink(file); rmdir(cache); rmdir(data);
     puts("ue4_malloc: ok");
     return 0;
 }

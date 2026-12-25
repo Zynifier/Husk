@@ -299,6 +299,20 @@ static char *es31_compute_pixels(const char *src)
     return out;
 }
 
+/* Unreal's decals (sprays), soft particles and water ask how far away the scene behind them is: of the GPU's framebuffer fetch, and where there is
+ * none they are told 0, endlessly far, and a decal draws nothing. ANGLE's Metal back end has none: they read a copy (es31_depth_copy). */
+#define ES31_DEPTH_UNIT 31
+static char *es31_depth_rewrite(const char *src)
+{
+    static const char none[] = "float DepthbufferFetchES2() { return 0.0; }",
+        copy[] = "uniform highp sampler2D husk_depth;\n  float DepthbufferFetchES2() { return texelFetch(husk_depth, ivec2(gl_FragCoord.xy), 0).x; }";
+    const char *at = strstr(src, none), *rest = at ? at + sizeof(none) - 1 : NULL;
+    if (!rest || !strstr(rest, "DepthbufferFetchES2()")) return NULL;
+    char *out = malloc(strlen(src) + sizeof(copy));
+    if (out) sprintf(out, "%.*s%s%s", (int)(at - src), src, copy, rest);
+    return out;
+}
+
 /* Any other compute shader is made an empty vertex shader, as Unreal ends the game over a program that does not link (w_glLinkProgram adds the
  * fragment one): the program is there and dispatching it does nothing. */
 static unsigned (*r_glCreateShader)(unsigned);
@@ -357,6 +371,8 @@ static void w_glShaderSource(unsigned sh, int count, const char *const *str, con
     char *down = es31_downgrade(cat, k, type == 0x8B31 /* GL_VERTEX_SHADER */, rec, &nrec);
     char *tb = es31_texbuf_rewrite(down);
     if (tb) { free(down); down = tb; }
+    char *depth = type == 0x8B30 /* GL_FRAGMENT_SHADER */ ? es31_depth_rewrite(down) : NULL;
+    if (depth) { free(down); down = depth; }
     char *inv = type == 0x8B31 /* GL_VERTEX_SHADER */ ? es31_invariant(down) : NULL;
     if (inv) { free(down); down = inv; }
     /* Unity's 3.1 shaders give uniforms explicit locations (UNITY_LOCATION(x) -> layout(location = x)), which ES 3.0 refuses
@@ -710,6 +726,8 @@ static uint64_t es31_prog_inputs(unsigned prog)
         bool is = t == 0x1404 || (t >= 0x8B53 && t <= 0x8B55), un = t == 0x1405 || (t >= 0x8DC6 && t <= 0x8DC8);
         in |= 1ull << at | (uint64_t)(is || un) << (at + 16) | (uint64_t)is << (at + 32);
     }
+    int depth = Q.uniform_loc(prog, "husk_depth");
+    if (depth >= 0) { void (*u1i)(int, int) = a_eglGetProcAddress("glUniform1i"); u1i(depth, ES31_DEPTH_UNIT); in |= 1ull << 61; }    /* it is the program in use */
     in |= 1ull << 63;
     if (prog < ES31_PROGS) g_es31_in[prog] = in;
     return in;
@@ -728,7 +746,7 @@ typedef struct {
     struct { unsigned buffer, divisor; long offset; int stride; } b[ES31_VA];
     unsigned dirty;                                         /* attributes whose pointer is out of date */
     uint64_t in; uint8_t as[ES31_VA]; unsigned prog;        /* the program and its inputs, the kind each was last given as */
-    unsigned unit, tb[32], sampler[32], tb_units, image[8], level, pfb, cfb, rows, sum; /* image units; for compute: a framebuffer, the rows, their adder; the active unit; each unit's buffer texture and sampler object; the units with one */
+    unsigned unit, tb[32], sampler[32], tb_units, image[8], level, pfb, cfb, rows, sum; bool depth_fresh; int depth_w, depth_h; unsigned depth_tex, depth_fb, depth_fmt; /* es31_depth_copy; image units; for compute: a framebuffer, the rows, their adder; the active unit; each unit's buffer texture and sampler object; the units with one */
 } es31_va;
 static es31_va *es31_va_get(void)
 {
@@ -1074,8 +1092,62 @@ static void w_glDispatchCompute(unsigned x, unsigned y, unsigned z)
     C.off(0x8C89); bindfb(0x8CA9, (unsigned)fb);
 }
 
+/*
+ * The scene's depth as it is now, for programs that read it: Metal cannot read the depth a pass is drawing to, so it is copied, once until
+ * something is drawn into it again (Unreal draws all that is solid first).
+ * shortcut: a clear with no new framebuffer bound does not count as a change, and the last texture unit is taken; no game seen does either.
+ */
+static void es31_depth_copy(es31_va *v)
+{
+    static void (*get)(unsigned, int *), (*att)(unsigned, unsigned, unsigned, int *), (*bind)(unsigned, unsigned), (*act)(unsigned), (*tex)(unsigned, unsigned), (*gent)(int, unsigned *), (*delt)(int, const unsigned *),
+        (*genf)(int, unsigned *), (*store)(unsigned, int, unsigned, int, int), (*param)(unsigned, unsigned, int), (*fbtex)(unsigned, unsigned, unsigned, unsigned, int), (*blit)(int, int, int, int, int, int, int, int, unsigned, unsigned),
+        (*en)(unsigned), (*dis)(unsigned); static unsigned char (*on)(unsigned);
+    if (!get) {
+        att = a_eglGetProcAddress("glGetFramebufferAttachmentParameteriv"); bind = a_eglGetProcAddress("glBindFramebuffer"); act = a_eglGetProcAddress("glActiveTexture"); tex = a_eglGetProcAddress("glBindTexture");
+        gent = a_eglGetProcAddress("glGenTextures"); delt = a_eglGetProcAddress("glDeleteTextures"); genf = a_eglGetProcAddress("glGenFramebuffers"); store = a_eglGetProcAddress("glTexStorage2D"); param = a_eglGetProcAddress("glTexParameteri");
+        fbtex = a_eglGetProcAddress("glFramebufferTexture2D"); blit = a_eglGetProcAddress("glBlitFramebuffer"); en = a_eglGetProcAddress("glEnable"); dis = a_eglGetProcAddress("glDisable"); on = a_eglGetProcAddress("glIsEnabled");
+        get = a_eglGetProcAddress("glGetIntegerv");
+    }
+    v->depth_fresh = true;
+    int draw = 0, read = 0, vp[4] = { 0 }, has = 0, bits = 0, kind = 0, sten = 0;
+    get(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &draw); get(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &read); get(0x0BA2 /* GL_VIEWPORT */, vp);
+    if (draw) att(0x8CA9, 0x8D00 /* GL_DEPTH_ATTACHMENT */, 0x8CD0 /* its object type */, &has);
+    int w = vp[0] + vp[2], h = vp[1] + vp[3];
+    if (!has || w <= 0 || h <= 0) { act(0x84C0 + ES31_DEPTH_UNIT); tex(0x0DE1, 0); act(0x84C0 + v->unit); return; }    /* nothing behind: no texture reads as 0 */
+    att(0x8CA9, 0x8D00, 0x8216 /* depth bits */, &bits); att(0x8CA9, 0x8D00, 0x8211 /* component type */, &kind);
+    has = 0; att(0x8CA9, 0x8D20 /* GL_STENCIL_ATTACHMENT */, 0x8CD0, &has); if (has) att(0x8CA9, 0x8D20, 0x8217 /* stencil bits */, &sten);
+    unsigned fmt = kind == 0x1406 /* GL_FLOAT */ ? (sten ? 0x8CAD : 0x8CAC) : bits == 16 ? 0x81A5 : sten ? 0x88F0 : 0x81A6;      /* a depth blit wants the same format */
+    act(0x84C0 + ES31_DEPTH_UNIT);
+    if (!v->depth_fb) genf(1, &v->depth_fb);
+    bind(0x8CA9, v->depth_fb);
+    if (v->depth_fmt != fmt || v->depth_w < w || v->depth_h < h) {
+        if (v->depth_tex) delt(1, &v->depth_tex);
+        gent(1, &v->depth_tex); tex(0x0DE1, v->depth_tex); store(0x0DE1, 1, fmt, w, h);
+        param(0x0DE1, 0x2801, 0x2600); param(0x0DE1, 0x2800, 0x2600); param(0x0DE1, 0x2802, 0x812F); param(0x0DE1, 0x2803, 0x812F);     /* GL_NEAREST, GL_CLAMP_TO_EDGE */
+        fbtex(0x8CA9, 0x821A, 0x0DE1, 0, 0); fbtex(0x8CA9, sten ? 0x821A /* GL_DEPTH_STENCIL_ATTACHMENT */ : 0x8D00, 0x0DE1, v->depth_tex, 0);
+        v->depth_fmt = fmt; v->depth_w = w; v->depth_h = h;
+    } else tex(0x0DE1, v->depth_tex);
+    act(0x84C0 + v->unit);
+    bind(0x8CA8, (unsigned)draw);
+    bool cut = on(0x0C11 /* GL_SCISSOR_TEST */); if (cut) dis(0x0C11);
+    for (int i = 0; i < 16 && a_glGetError(); i++) {}
+    blit(0, 0, w, h, 0, 0, w, h, 0x100 /* GL_DEPTH_BUFFER_BIT */, 0x2600);
+    unsigned e = a_glGetError(); static atomic_int said;
+    if (e && atomic_fetch_add(&said, 1) < 8) tl_log_line("es31: the scene's depth could not be copied (%dx%d, format 0x%x): error 0x%x", w, h, fmt, e);
+    if (cut) en(0x0C11);
+    bind(0x8CA9, (unsigned)draw); bind(0x8CA8, (unsigned)read);
+}
+static void es31_depth(void)
+{
+    es31_va *v = g_es31_shim ? es31_va_get() : NULL;
+    if (!v) return;
+    if (v->in >> 61 & 1 && !v->depth_fresh) es31_depth_copy(v);
+    if (t_depth_write) v->depth_fresh = false;
+}
+static void (*r_glBindFramebuffer)(unsigned, unsigned);
+static void w_glBindFramebuffer(unsigned t, unsigned f) { es31_va *v = g_es31_shim ? es31_va_get() : NULL; if (v) v->depth_fresh = false; r_glBindFramebuffer(t, f); }
 #define ES31_DRAW(name, count, call) do { \
-    es31_va_flush(); bool c_ = es31_check(); \
+    es31_va_flush(); es31_depth(); bool c_ = es31_check(); \
     call; \
     if (c_) es31_checked(name, count); \
 } while (0)
