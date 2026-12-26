@@ -12,7 +12,14 @@ const char *tl_jni_string(const jobj *o) { return (const char *)o; }
 jobj *tl_jni_new_string(const char *s) { return (jobj *)strdup(s); }
 void *tl_jni_env(void) { return NULL; }
 tl_lib *tl_ld_find_lib(const char *name) { return (tl_lib *)1; }
-void *tl_ld_sym(tl_lib *lib, const char *name) { assert(!strcmp(name, "Java_com_epicgames_ue4_GameActivity_handleAuthSessionResponse")); return game_response; }
+static char g_typed[80]; static int g_ok = -1, g_asked;
+static void game_text(void *env, void *self, int ok, void *s) { g_ok = ok; snprintf(g_typed, sizeof(g_typed), "%s", (const char *)s); }
+static void app_asks(const char *label, const char *text, int type) { g_asked = text ? 1 : 0; if (text) assert(!strcmp(label, "SEARCH") && !strcmp(text, "old") && type == 7); }
+void *tl_ld_sym(tl_lib *lib, const char *name)
+{
+    if (strstr(name, "nativeVirtualKeyboardResult")) return game_text;
+    assert(!strcmp(name, "Java_com_epicgames_ue4_GameActivity_handleAuthSessionResponse")); return game_response;
+}
 void tl_log_line(const char *f, ...) { }
 static int g_status, g_level = 0, g_known = -1; static void (*g_changed)(int);
 static void game_battery(void *env, void *cls, int status, int level, int temperature) { g_status = status; g_level = level; }
@@ -48,6 +55,12 @@ int main(void)
     a = vi(41); GA_inputDeviceInfo(&c); assert(c.ret.l && field("deviceId").i == 41 && field("controllerId").i == 1 && field("vendorId").i == 7 && !strcmp(field("name").l, "pad"));
     a = vi(1); GA_inputDeviceInfo(&c); assert(c.ret.l && field("controllerId").i == -1 && !strcmp(field("name").l, "Unknown"));      /* the touch screen: an answer all the same */
     GA_gamepad(&c); assert(c.ret.z);                            /* whichever number it has */
+    jvalue k[3] = { vi(7), vl("SEARCH"), vl("old") }; c.args = k;
+    GA_showKeyboard(&c); assert(!g_ok);                         /* nobody to type: the game is told so, and does not wait */
+    husk_ue4_set_text_handler(app_asks); GA_showKeyboard(&c); assert(g_asked);
+    husk_ue4_text_result("gold"); assert(g_ok == 1 && !strcmp(g_typed, "gold"));
+    husk_ue4_text_result(NULL); assert(!g_ok);
+    GA_hideKeyboard(&c); assert(!g_asked);
     puts("ue4_login: ok");
     return 0;
 }

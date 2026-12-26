@@ -172,6 +172,22 @@ static void GA_startAuth(tl_jcall *c)
     else husk_ue4_auth_response(NULL);
 }
 
+/* A text box of the game's: the app shows the phone's keyboard with what is in it, and gives back what was typed, or NULL when the user gave up. */
+static void (*g_text_handler)(const char *label, const char *text, int input_type);
+void husk_ue4_set_text_handler(void (*handler)(const char *label, const char *text, int input_type)) { g_text_handler = handler; }
+void husk_ue4_text_result(const char *text)
+{
+    tl_lib *lib = tl_ld_find_lib("libUE4.so");
+    void (*fn)(void *, void *, int, void *) = lib ? (void (*)(void *, void *, int, void *))tl_ld_sym(lib, "Java_com_epicgames_ue4_GameActivity_nativeVirtualKeyboardResult") : NULL;
+    if (fn) fn(tl_jni_env(), U.activity, text != NULL, tl_jni_new_string(text ? text : ""));
+}
+static void GA_showKeyboard(tl_jcall *c)
+{
+    if (g_text_handler) g_text_handler(S(c->args[1].l), S(c->args[2].l), c->args[0].i);
+    else husk_ue4_text_result(NULL);
+}
+static void GA_hideKeyboard(tl_jcall *c) { (void)c; if (g_text_handler) g_text_handler(NULL, NULL, 0); }
+
 /*
  * BatteryReceiver: the engine keeps the level it is sent and starts from 0, which Fortnite takes for a phone about to die: it stays at
  * 30 fps whatever its settings say. A level not known (yet) is told as a full battery.
@@ -273,6 +289,10 @@ static const tl_jhle k_hle[] = {
     M_(CLS, "AndroidThunkJava_InitHMDs", "()V", GA_initHMDs),
     M_(CLS, "AndroidThunkJava_DismissSplashScreen", "()V", GA_dismissSplash),
     M_(CLS, "AndroidThunkJava_StartAuthSession", "(Ljava/lang/String;)V", GA_startAuth),
+    M_(CLS, "AndroidThunkJava_ShowVirtualKeyboardInput", "(ILjava/lang/String;Ljava/lang/String;)V", GA_showKeyboard),
+    M_(CLS, "AndroidThunkJava_ShowVirtualKeyboardInputDialog", "(ILjava/lang/String;Ljava/lang/String;)V", GA_showKeyboard),
+    M_(CLS, "AndroidThunkJava_HideVirtualKeyboardInput", "()V", GA_hideKeyboard),
+    M_(CLS, "AndroidThunkJava_HideVirtualKeyboardInputDialog", "()V", GA_hideKeyboard),
     M_(BATTERY, "startReceiver", "(Landroid/app/Activity;)V", BR_start),
     M_("android/app/ActivityThread", "currentActivityThread", "()Landroid/app/ActivityThread;", AT_current),
     M_("android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", EOS_context),

@@ -33,6 +33,32 @@ static void show_login(const char *url, const char *scheme)
     });
 }
 
+/* A text box of the game's, as an alert with a field: the box itself may be behind the keyboard. */
+static void show_text(const char *label, const char *text, int type)
+{
+    NSString *title = label ? @(label) : nil, *old = text ? @(text) : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static __weak UIAlertController *up;
+        UIViewController *root = g_view.window.rootViewController;
+        if (!old) { [up dismissViewControllerAnimated:NO completion:nil]; return; }
+        if (up) return;                                     /* asked again for the box that is open */
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [a addTextFieldWithConfigurationHandler:^(UITextField *f) {
+            int kind = type & 0xf, look = type & 0xff0;     /* android.text.InputType */
+            f.text = old;
+            f.secureTextEntry = kind == 1 && (look == 0x80 || look == 0xe0);
+            f.keyboardType = kind == 2 ? UIKeyboardTypeNumbersAndPunctuation : look == 0x20 ? UIKeyboardTypeEmailAddress : look == 0x10 ? UIKeyboardTypeURL : UIKeyboardTypeDefault;
+            f.autocorrectionType = UITextAutocorrectionTypeNo; f.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        }];
+        __weak UIAlertController *w = a;
+        [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { husk_ue4_text_result(NULL); }]];
+        UIAlertAction *ok = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { husk_ue4_text_result(w.textFields[0].text.UTF8String ?: ""); }];
+        [a addAction:ok]; a.preferredAction = ok;           /* what Return presses */
+        up = a;
+        [root presentViewController:a animated:YES completion:nil];
+    });
+}
+
 /* Controllers: a place in g_pads is the controller's number to the game. Bits as in husk-tl-gamepad.h (TL_PAD_*). */
 static GCController *g_pads[4];
 
@@ -89,6 +115,7 @@ static void pads_sync(void)
     setenv("TL_UE4_NO_VULKAN", "1", 1);
     g_view = self;
     husk_ue4_set_auth_handler(show_login);
+    husk_ue4_set_text_handler(show_text);
     tl_ld_set_aot_dir(b.privateFrameworksPath.fileSystemRepresentation);
     if (!husk_ue4_launch([b pathForResource:@"game" ofType:@"apk"].fileSystemRepresentation, data.fileSystemRepresentation,
                          (__bridge void *)self.layer, w, h,

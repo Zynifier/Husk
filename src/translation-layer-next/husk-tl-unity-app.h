@@ -60,6 +60,10 @@ void husk_ue4_set_vulkan(const char *dylib);
  * main thread, with that redirect, or NULL if the user closed the page. */
 void husk_ue4_set_auth_handler(void (*handler)(const char *url, const char *scheme));
 void husk_ue4_auth_response(const char *redirect);
+/* Its text boxes: the handler (on the game's thread) shows a keyboard for a box holding text, with Android's input type, or takes it away when text is NULL;
+ * what was typed goes to husk_ue4_text_result, or NULL when the user gave up. */
+void husk_ue4_set_text_handler(void (*handler)(const char *label, const char *text, int input_type));
+void husk_ue4_text_result(const char *text);
 
 /* Flutter apps (libflutter.so): the engine and the app's Dart run natively; Impeller draws through ANGLE. */
 bool husk_flutter_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,
