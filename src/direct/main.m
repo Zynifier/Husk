@@ -18,10 +18,54 @@
 static __weak GameView *g_view;
 static ASWebAuthenticationSession *g_auth;          /* lives while the login page is up */
 
+/* The login page through the proxy built into the app (HuskProxy), which a web page cannot be given: a server there that signs in by itself sends back to
+ * the game at once. Anything else (a page to fill in) is told as nil, and shown. */
+@interface ProxyLogin : NSObject <NSURLSessionTaskDelegate>
+@property (nonatomic, copy) NSString *scheme;
+@property (nonatomic, copy) void (^done)(NSURL *);
+@end
+@implementation ProxyLogin
+- (void)finish:(NSURL *)u { void (^d)(NSURL *) = self.done; self.done = nil; if (d) dispatch_async(dispatch_get_main_queue(), ^{ d(u); }); }
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t willPerformHTTPRedirection:(NSHTTPURLResponse *)r newRequest:(NSURLRequest *)q completionHandler:(void (^)(NSURLRequest *))go
+{
+    bool back = [q.URL.scheme caseInsensitiveCompare:self.scheme] == NSOrderedSame;
+    if (back) [self finish:q.URL];
+    go(back ? nil : q);
+}
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))go
+{
+    /* such a proxy (Fiddler) answers for every site with a certificate of its own; only this request, which carries nothing of the user's, takes it */
+    bool tls = [c.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust];
+    go(tls ? NSURLSessionAuthChallengeUseCredential : NSURLSessionAuthChallengePerformDefaultHandling, tls ? [NSURLCredential credentialForTrust:c.protectionSpace.serverTrust] : nil);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e { [self finish:nil]; [s finishTasksAndInvalidate]; }
+@end
+
+/* The proxy built in, where the system has none of its own; nil otherwise. */
+static NSDictionary *own_proxy(void)
+{
+    NSArray<NSString *> *p = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"HuskProxy"] componentsSeparatedByString:@":"];
+    NSDictionary *sys = CFBridgingRelease(CFNetworkCopySystemProxySettings());
+    if (p.count != 2 || [sys[(id)kCFNetworkProxiesHTTPEnable] boolValue]) return nil;
+    return @{ @"HTTPEnable": @1, @"HTTPProxy": p[0], @"HTTPPort": @(p[1].intValue), @"HTTPSEnable": @1, @"HTTPSProxy": p[0], @"HTTPSPort": @(p[1].intValue) };
+}
+
+static void show_login_page(NSURL *page, NSString *back);
 static void show_login(const char *url, const char *scheme)
 {
     NSURL *page = [NSURL URLWithString:@(url)];
     NSString *back = @(scheme);
+    NSDictionary *proxy = own_proxy();
+    if (!page || !proxy) { show_login_page(page, back); return; }
+    ProxyLogin *l = [ProxyLogin new];
+    l.scheme = back;
+    l.done = ^(NSURL *to) { if (to) husk_ue4_auth_response(to.absoluteString.UTF8String); else show_login_page(page, back); };
+    NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    c.connectionProxyDictionary = proxy; c.timeoutIntervalForRequest = 20;
+    [[[NSURLSession sessionWithConfiguration:c delegate:l delegateQueue:nil] dataTaskWithURL:page] resume];
+}
+static void show_login_page(NSURL *page, NSString *back)
+{
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!page) { husk_ue4_auth_response(NULL); return; }
         [g_auth cancel];

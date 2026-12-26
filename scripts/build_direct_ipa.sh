@@ -3,6 +3,7 @@
 #
 #   scripts/build_direct_ipa.sh <game.apk> <name> [out.ipa]
 #
+# HUSK_PROXY=<host:port> builds in a proxy for the game's HTTP, used where the system has none set.
 # The game's libraries are converted to dylibs here (husk-tl-aot.c) and embedded as the app's own, so whatever signs the app
 # (AltStore, SideStore, Xcode) signs the game's code with it. The IPA contains the game: keep it to yourself.
 # Needs build/ios-arm64/sysroot/lib/libANGLE-shared.dylib (scripts/build_angle_ios.sh).
@@ -39,6 +40,10 @@ cp "$APK" "$APP/game.apk"
 cp "$R/src/app/Husk/Resources/cacert.pem" "$APP/"
 cp "$R/src/direct/Info.plist" "$APP/Info.plist"
 plutil -replace CFBundleDisplayName -string "$NAME" "$APP/Info.plist"
+if [ -n "${HUSK_PROXY:-}" ]; then
+    plutil -replace HuskProxy -string "$HUSK_PROXY" "$APP/Info.plist"
+    plutil -replace NSAppTransportSecurity -json '{"NSAllowsArbitraryLoads":true}' "$APP/Info.plist"     # or iOS refuses the proxy's own certificate
+fi
 for icon in "$W"/apk/res/drawable-xxxhdpi*/icon.png; do
     [ -f "$icon" ] || continue
     for s in 2 3; do sips -z $((60 * s)) $((60 * s)) "$icon" --out "$APP/Icon60@${s}x.png" >/dev/null; done

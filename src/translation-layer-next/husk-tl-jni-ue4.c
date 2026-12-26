@@ -43,19 +43,31 @@ static const struct { const char *key, *value; } k_meta[] = {
     { "com.epicgames.ue4.GameActivity.bAllowIMU", "true" }, { "com.epicgames.ue4.GameActivity.bSupportsVulkan", "false" },
     { "com.epicgames.ue4.GameActivity.StartupPermissions", "" },
 };
+/* The proxy built into the app (HuskProxy, "host:port", in its Info.plist), for where the system has none. */
+static const char *own_proxy(bool port)
+{
+    static char host[256];
+    CFStringRef s = CFBundleGetValueForInfoDictionaryKey(CFBundleGetMainBundle(), CFSTR("HuskProxy"));
+    if (!s || CFGetTypeID(s) != CFStringGetTypeID() || !CFStringGetCString(s, host, sizeof(host), kCFStringEncodingUTF8)) return NULL;
+    char *colon = strrchr(host, ':');
+    if (!colon || colon == host || atoi(colon + 1) <= 0) return NULL;
+    *colon = 0;
+    if (port) tl_log_line("ue4: the game's HTTP goes through the app's own proxy, %s:%s", host, colon + 1);
+    return port ? colon + 1 : host;
+}
 /* The Wi-Fi network's manual HTTP proxy, which Java has in http.proxyHost and http.proxyPort: the engine's libcurl does not look for the system's. */
 static const char *http_proxy(bool port)
 {
     static char host[256], number[16];
     CFDictionaryRef d = CFNetworkCopySystemProxySettings();
-    if (!d) return NULL;
+    if (!d) return own_proxy(port);
     int on = 0, n = 0;
     CFNumberRef e = CFDictionaryGetValue(d, kCFNetworkProxiesHTTPEnable), p = CFDictionaryGetValue(d, kCFNetworkProxiesHTTPPort);
     CFStringRef h = CFDictionaryGetValue(d, kCFNetworkProxiesHTTPProxy);
     bool ok = e && CFNumberGetValue(e, kCFNumberIntType, &on) && on && p && CFNumberGetValue(p, kCFNumberIntType, &n) && n > 0
               && h && CFStringGetCString(h, host, sizeof(host), kCFStringEncodingUTF8) && host[0];
     CFRelease(d);
-    if (!ok) return NULL;
+    if (!ok) return own_proxy(port);
     snprintf(number, sizeof(number), "%d", n);
     if (port) tl_log_line("ue4: the game's HTTP goes through the Wi-Fi network's proxy, %s:%s", host, number);
     return port ? number : host;
