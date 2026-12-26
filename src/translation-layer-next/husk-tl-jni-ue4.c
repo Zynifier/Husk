@@ -8,6 +8,7 @@
 #include "husk-tl-jni.h"
 
 #include <CFNetwork/CFNetwork.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -187,6 +188,22 @@ static void GA_showKeyboard(tl_jcall *c)
     else husk_ue4_text_result(NULL);
 }
 static void GA_hideKeyboard(tl_jcall *c) { (void)c; if (g_text_handler) g_text_handler(NULL, NULL, 0); }
+
+/* The parts of the screen a notch, round corners and the home bar take, as fractions of its size: the game keeps its buttons and text off them. */
+static float g_safe[4];
+static atomic_bool g_safe_ready;
+void tl_ue4_apply_safe_area(void)                                               /* the engine is there to be told, now and from now on */
+{
+    atomic_store(&g_safe_ready, true);
+    tl_lib *lib = tl_ld_find_lib("libUE4.so");
+    void (*fn)(void *, void *, int, float, float, float, float) = lib ? (void (*)(void *, void *, int, float, float, float, float))tl_ld_sym(lib, "Java_com_epicgames_ue4_GameActivity_nativeSetSafezoneInfo") : NULL;
+    if (fn) fn(tl_jni_env(), U.activity, 0 /* landscape */, g_safe[0], g_safe[1], g_safe[2], g_safe[3]);
+}
+void husk_ue4_set_safe_area(float left, float top, float right, float bottom)
+{
+    g_safe[0] = left; g_safe[1] = top; g_safe[2] = right; g_safe[3] = bottom;
+    if (atomic_load(&g_safe_ready)) tl_ue4_apply_safe_area();
+}
 
 /*
  * BatteryReceiver: the engine keeps the level it is sent and starts from 0, which Fortnite takes for a phone about to die: it stays at

@@ -100,6 +100,13 @@ static void pads_sync(void)
 + (Class)layerClass { return CAMetalLayer.class; }
 - (ASPresentationAnchor)presentationAnchorForWebAuthenticationSession:(ASWebAuthenticationSession *)s { return self.window; }
 
+- (void)safeAreaInsetsDidChange
+{
+    [super safeAreaInsetsDidChange];
+    CGSize s = self.bounds.size; UIEdgeInsets e = self.safeAreaInsets;
+    if (s.width > s.height && s.height > 0) husk_ue4_set_safe_area(e.left / s.width, e.top / s.height, e.right / s.width, e.bottom / s.height);
+}
+
 - (void)layoutSubviews
 {
     [super layoutSubviews];
@@ -107,6 +114,7 @@ static void pads_sync(void)
     int w = (int)lround(self.bounds.size.width * k), h = (int)lround(self.bounds.size.height * k);
     if (_started || !self.window || w <= h) return;         /* the game is told its size once: wait for landscape */
     _started = YES;
+    [self safeAreaInsetsDidChange];                         /* it may have come before the view was landscape */
     ((CAMetalLayer *)self.layer).drawableSize = CGSizeMake(w, h);
 
     NSBundle *b = NSBundle.mainBundle;

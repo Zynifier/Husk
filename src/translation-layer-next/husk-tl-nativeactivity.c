@@ -33,6 +33,7 @@ void *tl_nwindow_get(void);
 void tl_ue4_hle_install(const char *pkg, const char *apk, const char *data, const char *ext_files);
 void tl_ue4_set_activity(jobj *activity);
 const char *tl_ue4_meta(const char *key);
+void tl_ue4_apply_safe_area(void);
 
 #define CLS "com/epicgames/ue4/GameActivity"
 
@@ -450,6 +451,7 @@ static void *ui_main(void *arg)
         typedef void (*sv_fn)(void *env, void *self, int w, int h);
         sv_fn set_surface = (sv_fn)NATIVE("nativeSetSurfaceViewInfo", "(II)V");
         if (set_surface) set_surface(env, activity, N.cfg.width, N.cfg.height);
+        tl_ue4_apply_safe_area();
     }
     if (N.callbacks.onNativeWindowCreated) N.callbacks.onNativeWindowCreated(&N.na, N.window);
     if (N.callbacks.onNativeWindowResized) N.callbacks.onNativeWindowResized(&N.na, N.window);

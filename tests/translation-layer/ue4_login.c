@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* The game's web login reaches the app with its page and scheme, and the redirect (or a closed page) reaches the game. So does the battery. */
+/* The game's web login reaches the app with its page and scheme, and the redirect (or a closed page) reaches the game. So do the battery, what a controller is, typed text
+ * and the screen's margins. */
 #include "../../src/translation-layer-next/husk-tl-jni-ue4.c"
 
 #include <assert.h>
@@ -12,12 +13,14 @@ const char *tl_jni_string(const jobj *o) { return (const char *)o; }
 jobj *tl_jni_new_string(const char *s) { return (jobj *)strdup(s); }
 void *tl_jni_env(void) { return NULL; }
 tl_lib *tl_ld_find_lib(const char *name) { return (tl_lib *)1; }
-static char g_typed[80]; static int g_ok = -1, g_asked;
+static char g_typed[80]; static int g_ok = -1, g_asked; static float g_margin[4]; static int g_told;
 static void game_text(void *env, void *self, int ok, void *s) { g_ok = ok; snprintf(g_typed, sizeof(g_typed), "%s", (const char *)s); }
+static void game_margins(void *env, void *self, int portrait, float l, float t, float r, float b) { assert(!portrait); g_told++; g_margin[0] = l; g_margin[1] = t; g_margin[2] = r; g_margin[3] = b; }
 static void app_asks(const char *label, const char *text, int type) { g_asked = text ? 1 : 0; if (text) assert(!strcmp(label, "SEARCH") && !strcmp(text, "old") && type == 7); }
 void *tl_ld_sym(tl_lib *lib, const char *name)
 {
     if (strstr(name, "nativeVirtualKeyboardResult")) return game_text;
+    if (strstr(name, "nativeSetSafezoneInfo")) return game_margins;
     assert(!strcmp(name, "Java_com_epicgames_ue4_GameActivity_handleAuthSessionResponse")); return game_response;
 }
 void tl_log_line(const char *f, ...) { }
@@ -61,6 +64,9 @@ int main(void)
     husk_ue4_text_result("gold"); assert(g_ok == 1 && !strcmp(g_typed, "gold"));
     husk_ue4_text_result(NULL); assert(!g_ok);
     GA_hideKeyboard(&c); assert(!g_asked);
+    husk_ue4_set_safe_area(.1f, 0, .1f, .05f); assert(!g_told); /* kept until the engine is there */
+    tl_ue4_apply_safe_area(); assert(g_told == 1 && g_margin[0] == .1f && g_margin[1] == 0 && g_margin[3] == .05f);
+    husk_ue4_set_safe_area(.2f, 0, 0, 0); assert(g_told == 2 && g_margin[0] == .2f);
     puts("ue4_login: ok");
     return 0;
 }

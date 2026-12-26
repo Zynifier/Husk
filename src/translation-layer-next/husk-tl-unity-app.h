@@ -64,6 +64,8 @@ void husk_ue4_auth_response(const char *redirect);
  * what was typed goes to husk_ue4_text_result, or NULL when the user gave up. */
 void husk_ue4_set_text_handler(void (*handler)(const char *label, const char *text, int input_type));
 void husk_ue4_text_result(const char *text);
+/* The margins the game keeps its buttons out of, as fractions of the screen; before the launch and whenever they change. */
+void husk_ue4_set_safe_area(float left, float top, float right, float bottom);
 
 /* Flutter apps (libflutter.so): the engine and the app's Dart run natively; Impeller draws through ANGLE. */
 bool husk_flutter_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,
