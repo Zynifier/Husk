@@ -3,7 +3,9 @@
 #include "husk-tl-nativeactivity.h"
 
 #include <malloc/malloc.h>
+#include <Block.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -494,12 +496,8 @@ void tl_inq_touch(int phase, int id, float x, float y);
 void tl_na_touch(int phase, int id, float x, float y) { tl_inq_touch(phase, id, x, y); }
 /* The app left the screen or came back: the engine is told as an activity is -- onPause and the window losing focus, onResume and gaining it -- so it stops drawing and
  * silences its audio instead of feeding a GPU iOS will no longer let it have. Only real changes are passed on. */
-void tl_na_set_paused(bool paused)
+static void na_tell_paused(bool paused)
 {
-    static atomic_bool is_paused;
-    if (!N.started || !N.callbacks.onResume) return;
-    if (atomic_exchange(&is_paused, paused) == paused) return;
-    tl_log_line("ue4: %s", paused ? "pausing" : "resuming");
     if (paused) {
         if (N.callbacks.onWindowFocusChanged) N.callbacks.onWindowFocusChanged(&N.na, 0);
         if (N.callbacks.onPause) N.callbacks.onPause(&N.na);
@@ -507,4 +505,18 @@ void tl_na_set_paused(bool paused)
         if (N.callbacks.onResume) N.callbacks.onResume(&N.na);
         if (N.callbacks.onWindowFocusChanged) N.callbacks.onWindowFocusChanged(&N.na, 1);
     }
+}
+void tl_na_set_paused(bool paused)
+{
+    static atomic_bool is_paused;
+    if (!N.started || !N.callbacks.onResume) return;
+    if (atomic_exchange(&is_paused, paused) == paused) return;
+    tl_log_line("ue4: %s", paused ? "pausing" : "resuming");
+    /* The engine holds the caller until its own thread has answered, which it has been seen never to do, and iOS ends an app whose main thread stands
+     * still for ten seconds: told from another thread, and waited for no longer than this. Not a serial
+     * queue: a pause that is never answered must not hold up the resume after it. */
+    dispatch_block_t tell = dispatch_block_create(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, ^{ na_tell_paused(paused); });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), tell);
+    if (dispatch_block_wait(tell, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) tl_log_line("ue4: the engine has not answered in 2 s; going on without it");
+    Block_release(tell);
 }
