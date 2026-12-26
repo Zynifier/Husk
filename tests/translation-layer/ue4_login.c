@@ -55,6 +55,9 @@ int main(void)
     a = vl("file:///etc/passwd"); g_page[0] = 0; strcpy(g_back, "none"); GA_startAuth(&c); assert(!g_page[0] && !g_back[0]);   /* web pages only */
     BR_start(&c); assert(g_level == 100 && g_status == 5);      /* not known yet: never the 0 that games take for a dying phone */
     g_changed(42 | 3 << 8); assert(g_level == 42 && g_status == 3);
+    g_changed(9 | 3 << 8); assert(g_level == 9);
+    snprintf(U.pkg, sizeof(U.pkg), "com.epicgames.fortnite"); g_changed(9 | 3 << 8); assert(g_level == 16);      /* never its low-power mode */
+    snprintf(U.pkg, sizeof(U.pkg), "com.example.game");
     a = vi(41); GA_inputDeviceInfo(&c); assert(c.ret.l && field("deviceId").i == 41 && field("controllerId").i == 1 && field("vendorId").i == 7 && !strcmp(field("name").l, "pad"));
     a = vi(1); GA_inputDeviceInfo(&c); assert(c.ret.l && field("controllerId").i == -1 && !strcmp(field("name").l, "Unknown"));      /* the touch screen: an answer all the same */
     GA_gamepad(&c); assert(c.ret.z);                            /* whichever number it has */

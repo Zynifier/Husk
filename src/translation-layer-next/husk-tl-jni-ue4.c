@@ -227,7 +227,9 @@ static void battery_event(int b)
 {
     void (*fn)(void *, void *, int, int, int) = tl_jni_native(BATTERY, "dispatchEvent", "(III)V");
     if (b < 0) b = 100 | 5 << 8;                                               /* BATTERY_STATUS_FULL */
-    if (fn) fn(tl_jni_env(), NULL, b >> 8 & 0xff, b & 0xff, 250);              /* status, percent, tenths of a degree: iOS does not say */
+    int pct = b & 0xff;
+    if (pct <= 15 && !strcmp(U.pkg, "com.epicgames.fortnite")) pct = 16;       /* from 15 down it cuts its graphics and frame rate, and once back up warns of "low performance mode" for good */
+    if (fn) fn(tl_jni_env(), NULL, b >> 8 & 0xff, pct, 250);              /* status, percent, tenths of a degree: iOS does not say */
 }
 static void BR_start(tl_jcall *c) { (void)c; battery_event(tl_battery(battery_event)); }
 
