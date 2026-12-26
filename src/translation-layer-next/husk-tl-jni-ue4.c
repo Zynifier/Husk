@@ -231,16 +231,17 @@ static void battery_event(int b)
 }
 static void BR_start(tl_jcall *c) { (void)c; battery_event(tl_battery(battery_event)); }
 
-/* The engine is up. Fortnite offers a phone the frame rates its own list has tried there, and those of 45, 90 and 120 only through Swappy:
- * every one is offered, whatever the phone can do, and the screen goes as fast as it can. */
+/* The engine is up. Fortnite holds itself to the frame rate chosen in its settings, and its lobby to 30 whatever is chosen, by
+ * Swappy or by rhi.SyncInterval. What the console sets there outranks the game's own later tries, so it runs as fast as the device can. */
 void tl_set_refresh_rate(int hz);
+void tl_egl_uncap(void);
 static void GA_dismissSplash(tl_jcall *c)
 {
     (void)c;
-    static const char *const cmd[] = { "a.UseSwappyForFramePacing 1", "Fort.Mobile.MaxAllowedFrameRate 120" };
+    static const char *const cmd[] = { "a.UseSwappyForFramePacing 0", "rhi.SyncInterval 0", "t.MaxFPS 0" };
     tl_lib *lib = strcmp(U.pkg, "com.epicgames.fortnite") ? NULL : tl_ld_find_lib("libUE4.so");
     void (*fn)(void *, void *, void *) = lib ? (void (*)(void *, void *, void *))tl_ld_sym(lib, "Java_com_epicgames_ue4_GameActivity_nativeConsoleCommand") : NULL;
-    if (fn) tl_set_refresh_rate(120);
+    if (fn) { tl_set_refresh_rate(120); tl_egl_uncap(); }
     for (size_t i = 0; fn && i < sizeof(cmd) / sizeof(*cmd); i++) fn(tl_jni_env(), U.activity, tl_jni_new_string(cmd[i]));
 }
 

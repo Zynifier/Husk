@@ -3,6 +3,12 @@
 #include "husk-tl-egl.h"
 
 #include <dlfcn.h>
+#include <CoreGraphics/CGGeometry.h>
+#include <dispatch/dispatch.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread/qos.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -430,6 +436,57 @@ static void tex_swap(EGLDisplay d, EGLSurface s, void *win)
     a_glBindFramebuffer(0x8CA8, (unsigned)old_fb);
     tl_nwindow_post(win, buf, w, h, true);
 }
+/* A game that runs faster than the screen: iOS holds up its drawing until the screen gives a buffer back. After tl_egl_uncap a thread of its own
+ * waits for that buffer, and a frame is handed to the screen only once there is one to go on with; the frames in between are just drawn. */
+static atomic_bool g_uncapped;
+static struct { void *_Atomic layer, *_Atomic ready; dispatch_semaphore_t want; } g_next;        /* ready: the buffer after the one drawn to, retained */
+static void *(*r_nextDrawable)(void *, SEL);
+static void *cp_send(void *o, const char *sel);
+static void *next_drawable_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("husk-drawable");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (;;) {
+        dispatch_semaphore_wait(g_next.want, DISPATCH_TIME_FOREVER);
+        void *d = NULL;
+        while (!d) {
+            void *pool = cp_send(cp_send(objc_getClass("NSAutoreleasePool"), "alloc"), "init"), *layer = atomic_load(&g_next.layer);
+            if ((d = r_nextDrawable(layer, sel_registerName("nextDrawable")))) cp_send(d, "retain");
+            cp_send(pool, "drain");
+            if (!d) usleep(5000);                                 /* none within a second: the app is not on the screen */
+        }
+        atomic_store(&g_next.ready, d);
+    }
+    return NULL;
+}
+static void *w_nextDrawable(void *layer, SEL sel)
+{
+    void *was = atomic_load(&g_next.layer), *d = atomic_exchange(&g_next.ready, NULL);
+    if (was != layer) { cp_send(layer, "retain"); atomic_store(&g_next.layer, layer); }   /* kept for good: the thread may be waiting on the old one */
+    if (d || !was) dispatch_semaphore_signal(g_next.want);
+    if (!d) return r_nextDrawable(layer, sel);
+    cp_send(d, "autorelease");
+    CGSize size = ((CGSize (*)(void *, SEL))objc_msgSend)(layer, sel_registerName("drawableSize"));
+    void *tex = cp_send(d, "texture");
+    bool same = cp_send(d, "layer") == layer && (unsigned long)cp_send(tex, "width") == (unsigned long)size.width
+                && (unsigned long)cp_send(tex, "height") == (unsigned long)size.height;
+    return same ? d : r_nextDrawable(layer, sel);                 /* another window, or another size, since */
+}
+void tl_egl_uncap(void)
+{
+    Method m = class_getInstanceMethod((Class)objc_getClass("CAMetalLayer"), sel_registerName("nextDrawable"));
+    if (!m || atomic_exchange(&g_uncapped, true)) return;
+    g_next.want = dispatch_semaphore_create(0);
+    r_nextDrawable = (void *(*)(void *, SEL))method_getImplementation(m);
+    pthread_t t;
+    if (pthread_create(&t, NULL, next_drawable_thread, NULL)) { atomic_store(&g_uncapped, false); return; }
+    pthread_detach(t);
+    method_setImplementation(m, (IMP)w_nextDrawable);
+}
+/* Until the first buffer was asked for there is nothing to wait for. */
+static bool present_due(void) { return !atomic_load(&g_next.layer) || atomic_load(&g_next.ready); }
+
 static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
 {
     void *texwin = tex_window_of(s);
@@ -455,7 +512,13 @@ static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
         fprintf(stderr, "egl: calls so far, by function: %s\n", hist);
     }
     if (E.frame_dir[0] && (n % (unsigned long)E.frame_every == 0 || n <= 3)) save_frame(d, s, n);
-    return E.frame_dir[0] ? EGL_TRUE : a_eglSwapBuffers(d, s);
+    if (E.frame_dir[0]) return EGL_TRUE;
+    if (atomic_load(&g_uncapped) && !present_due()) {
+        static void (*flush)(void);
+        if (!flush) flush = (void (*)(void))tl_egl_resolve("glFlush");
+        if (flush) { flush(); return EGL_TRUE; }
+    }
+    return a_eglSwapBuffers(d, s);
 }
 
 /* The damage-region swaps (Flutter's engine, HWUI): the same as a whole swap here -- through the wrapper, so a frame reaches the
