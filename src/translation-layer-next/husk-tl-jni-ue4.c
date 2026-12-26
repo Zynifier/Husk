@@ -236,7 +236,21 @@ static void GA_orientation(tl_jcall *c) { c->ret = vi(1); }                    /
 static void GA_netType(tl_jcall *c) { c->ret = vi(4); }                        /* ENetworkConnectionType: Wi-Fi (1 is no connection) */
 static void GA_netTime(tl_jcall *c) { c->ret = vj(0); }
 extern bool tl_pad_connected(int slot);
-static void GA_gamepad(tl_jcall *c) { c->ret = vz(tl_pad_connected(0)); }
+static void GA_gamepad(tl_jcall *c) { c->ret = vz(tl_pad_connected(0) || tl_pad_connected(1) || tl_pad_connected(2) || tl_pad_connected(3)); }
+/* What a controller is. The engine asks at its first event, and drops all it sends when there is no answer. */
+static void GA_inputDeviceInfo(tl_jcall *c)
+{
+#define DEV "android/view/InputDevice"
+#define STRING "Ljava/lang/String;"
+    jobj *o = tl_jni_new_object(tl_jni_class(CLS "$InputDeviceInfo")), *d = tl_jni_call(tl_jni_class_object(DEV), "getDevice", "(I)L" DEV ";", c->args).l;
+    tl_jni_set_field(o, "deviceId", "I", c->args[0]);
+    tl_jni_set_field(o, "vendorId", "I", d ? tl_jni_call(d, "getVendorId", "()I", NULL) : vi(0));
+    tl_jni_set_field(o, "productId", "I", d ? tl_jni_call(d, "getProductId", "()I", NULL) : vi(0));
+    tl_jni_set_field(o, "controllerId", "I", d ? tl_jni_call(d, "getControllerNumber", "()I", NULL) : vi(-1));
+    tl_jni_set_field(o, "name", STRING, d ? tl_jni_call(d, "getName", "()" STRING, NULL) : vl(tl_jni_new_string("Unknown")));
+    tl_jni_set_field(o, "descriptor", STRING, d ? tl_jni_call(d, "getDescriptor", "()" STRING, NULL) : vl(tl_jni_new_string("Unknown")));
+    c->ret = vl(o);
+}
 static void GA_listInputDevices(tl_jcall *c) { c->ret = vl(tl_jni_new_string("")); }
 static void GA_isOBBInAPK(tl_jcall *c) { c->ret = vz(0); }
 static void GA_boolObj(tl_jcall *c)                                            /* java.lang.Boolean true */
@@ -292,6 +306,7 @@ static const tl_jhle k_hle[] = {
     M_(CLS, "AndroidThunkJava_GetNetworkConnectionType", "()I", GA_netType),
     M_(CLS, "AndroidThunkJava_GetNetworkTimeMillis", "()J", GA_netTime),
     M_(CLS, "AndroidThunkJava_IsGamepadAttached", "()Z", GA_gamepad),
+    M_(CLS, "AndroidThunkJava_GetInputDeviceInfo", "(I)L" CLS "$InputDeviceInfo;", GA_inputDeviceInfo),
     M_(CLS, "AndroidThunkJava_ListInputDevices", "(I)Ljava/lang/String;", GA_listInputDevices),
     M_(CLS, "AndroidThunkJava_GetFunnelId", "()Ljava/lang/String;", GA_emptyString),
     M_(CLS, "AndroidThunkJava_GetLoginId", "()Ljava/lang/String;", GA_emptyString),

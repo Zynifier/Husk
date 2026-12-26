@@ -5,6 +5,7 @@
  */
 #import <AVFoundation/AVFoundation.h>
 #import <AuthenticationServices/AuthenticationServices.h>
+#import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIKit.h>
 
@@ -30,6 +31,39 @@ static void show_login(const char *url, const char *scheme)
         g_auth.presentationContextProvider = g_view;
         if (![g_auth start]) husk_ue4_auth_response(NULL);
     });
+}
+
+/* Controllers: a place in g_pads is the controller's number to the game. Bits as in husk-tl-gamepad.h (TL_PAD_*). */
+static GCController *g_pads[4];
+
+static void pad_send(int slot)
+{
+    GCExtendedGamepad *p = g_pads[slot].extendedGamepad;
+    GCControllerButtonInput *b[] = { p.buttonA, p.buttonB, p.buttonX, p.buttonY, p.leftShoulder, p.rightShoulder, p.leftThumbstickButton, p.rightThumbstickButton,
+                                     p.buttonMenu, p.buttonOptions, p.buttonHome, p.dpad.up, p.dpad.down, p.dpad.left, p.dpad.right };
+    unsigned down = 0;
+    for (int i = 0; i < 15; i++) if (b[i].pressed) down |= 1u << i;
+    husk_gamepad_update(slot, down, p.leftThumbstick.xAxis.value, p.leftThumbstick.yAxis.value,
+                        p.rightThumbstick.xAxis.value, p.rightThumbstick.yAxis.value, p.leftTrigger.value, p.rightTrigger.value);
+}
+
+/* After one comes or goes, and when the app is back in front, where changes meanwhile were not told. */
+static void pads_sync(void)
+{
+    NSArray<GCController *> *now = GCController.controllers;
+    for (int i = 0; i < 4; i++) if (g_pads[i] && ![now containsObject:g_pads[i]]) { husk_gamepad_update(i, 0, 0, 0, 0, 0, 0, 0); husk_gamepad_disconnect(i); g_pads[i] = nil; }
+    for (GCController *c in now) {
+        int slot = -1;
+        for (int i = 0; i < 4; i++) if (g_pads[i] == c) slot = i;
+        if (slot >= 0) { pad_send(slot); continue; }
+        for (int i = 3; i >= 0; i--) if (!g_pads[i]) slot = i;
+        if (slot < 0 || !c.extendedGamepad) continue;
+        g_pads[slot] = c;
+        husk_gamepad_connect(slot, c.vendorName.UTF8String);
+        c.extendedGamepad.buttonMenu.preferredSystemGestureState = GCSystemGestureStateDisabled;        /* the game's, not iOS's */
+        c.extendedGamepad.buttonOptions.preferredSystemGestureState = GCSystemGestureStateDisabled;
+        c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *e) { pad_send(slot); };
+    }
 }
 
 @implementation GameView {
@@ -125,7 +159,7 @@ static void show_login(const char *url, const char *scheme)
     self.window.rootViewController = [GameController new];
     [self.window makeKeyAndVisible];
 }
-- (void)sceneDidBecomeActive:(UIScene *)scene { husk_unity_set_paused(false); }
+- (void)sceneDidBecomeActive:(UIScene *)scene { husk_unity_set_paused(false); pads_sync(); }
 - (void)sceneWillResignActive:(UIScene *)scene { husk_unity_set_paused(true); }
 @end
 
@@ -137,6 +171,8 @@ static void show_login(const char *url, const char *scheme)
     app.idleTimerDisabled = YES;
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
     [AVAudioSession.sharedInstance setActive:YES error:nil];
+    for (NSNotificationName n in @[ GCControllerDidConnectNotification, GCControllerDidDisconnectNotification ])
+        [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { pads_sync(); }];
     return YES;
 }
 @end

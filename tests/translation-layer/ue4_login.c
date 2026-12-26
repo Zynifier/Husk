@@ -18,6 +18,20 @@ static int g_status, g_level = 0, g_known = -1; static void (*g_changed)(int);
 static void game_battery(void *env, void *cls, int status, int level, int temperature) { g_status = status; g_level = level; }
 void *tl_jni_native(const char *cls, const char *name, const char *sig) { assert(!strcmp(cls, BATTERY) && !strcmp(name, "dispatchEvent")); return game_battery; }
 int tl_battery(void (*changed)(int)) { g_changed = changed; return g_known; }
+/* one controller, device 41, and the last object's fields */
+static int g_dev; static struct { char name[20]; jvalue v; } g_f[6]; static int g_nf;
+jobj *tl_jni_new_object(tl_jclass *c) { g_nf = 0; return (jobj *)g_f; }
+tl_jclass *tl_jni_class(const char *n) { return NULL; }
+jobj *tl_jni_class_object(const char *n) { return NULL; }
+void tl_jni_set_field(jobj *o, const char *n, const char *sig, jvalue v) { snprintf(g_f[g_nf].name, 20, "%s", n); g_f[g_nf++].v = v; }
+jvalue tl_jni_call(jobj *o, const char *n, const char *sig, const jvalue *a)
+{
+    if (!strcmp(n, "getDevice")) return vl(a[0].i == 41 ? &g_dev : NULL);
+    assert(o == (jobj *)&g_dev);
+    return !strcmp(n, "getName") ? vl("pad") : !strcmp(n, "getDescriptor") ? vl("d") : vi(!strcmp(n, "getControllerNumber") ? 1 : 7);
+}
+bool tl_pad_connected(int slot) { return slot == 2; }
+static jvalue field(const char *n) { for (int i = 0; i < g_nf; i++) if (!strcmp(g_f[i].name, n)) return g_f[i].v; assert(!"no such field"); return vi(0); }
 
 int main(void)
 {
@@ -31,6 +45,9 @@ int main(void)
     a = vl("file:///etc/passwd"); g_page[0] = 0; strcpy(g_back, "none"); GA_startAuth(&c); assert(!g_page[0] && !g_back[0]);   /* web pages only */
     BR_start(&c); assert(g_level == 100 && g_status == 5);      /* not known yet: never the 0 that games take for a dying phone */
     g_changed(42 | 3 << 8); assert(g_level == 42 && g_status == 3);
+    a = vi(41); GA_inputDeviceInfo(&c); assert(c.ret.l && field("deviceId").i == 41 && field("controllerId").i == 1 && field("vendorId").i == 7 && !strcmp(field("name").l, "pad"));
+    a = vi(1); GA_inputDeviceInfo(&c); assert(c.ret.l && field("controllerId").i == -1 && !strcmp(field("name").l, "Unknown"));      /* the touch screen: an answer all the same */
+    GA_gamepad(&c); assert(c.ret.z);                            /* whichever number it has */
     puts("ue4_login: ok");
     return 0;
 }
