@@ -240,11 +240,12 @@ void tl_egl_uncap(void);
 static void GA_dismissSplash(tl_jcall *c)
 {
     (void)c;
-    static const char *const cmd[] = { "a.UseSwappyForFramePacing 0", "rhi.SyncInterval 0", "t.MaxFPS 0" };
+    const char *const cmd[] = { "a.UseSwappyForFramePacing 0", "rhi.SyncInterval 0", "t.MaxFPS 0",
+                                       getenv("TL_UE4_FULL_RES") ? "r.MobileContentScaleFactor 0" : NULL };      /* it draws 720 lines otherwise */
     tl_lib *lib = strcmp(U.pkg, "com.epicgames.fortnite") ? NULL : tl_ld_find_lib("libUE4.so");
     void (*fn)(void *, void *, void *) = lib ? (void (*)(void *, void *, void *))tl_ld_sym(lib, "Java_com_epicgames_ue4_GameActivity_nativeConsoleCommand") : NULL;
     if (fn) { tl_set_refresh_rate(120); tl_egl_uncap(); }
-    for (size_t i = 0; fn && i < sizeof(cmd) / sizeof(*cmd); i++) fn(tl_jni_env(), U.activity, tl_jni_new_string(cmd[i]));
+    for (size_t i = 0; fn && i < sizeof(cmd) / sizeof(*cmd); i++) if (cmd[i]) fn(tl_jni_env(), U.activity, tl_jni_new_string(cmd[i]));
 }
 
 /* com.epicgames.mobile.eossdk.EOSSDK: the statics Epic Online Services' native library calls while it starts */

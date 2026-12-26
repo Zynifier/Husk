@@ -30,11 +30,13 @@
 			<key>UISceneDelegateClassName</key><string>SceneDelegate</string>
 		</dict></array></dict>
 	</dict>
-	<key>UIDeviceFamily</key><array><integer>1</integer></array>
+	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
 	<key>UIFileSharingEnabled</key><true/>
 	<key>UILaunchScreen</key><dict/>
 	<key>CADisableMinimumFrameDurationOnPhone</key><true/>
 	<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+	<!-- a Mac lets a window go full screen only when an iPad app takes all four; on an iPad the app still asks for landscape -->
+	<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 </dict>

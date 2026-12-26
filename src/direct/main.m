@@ -147,6 +147,7 @@ static void pads_sync(void)
 - (void)safeAreaInsetsDidChange
 {
     [super safeAreaInsetsDidChange];
+    if (NSProcessInfo.processInfo.isiOSAppOnMac) return;     /* a window has no notch */
     CGSize s = self.bounds.size; UIEdgeInsets e = self.safeAreaInsets;
     if (s.width > s.height && s.height > 0) husk_ue4_set_safe_area(e.left / s.width, e.top / s.height, e.right / s.width, e.bottom / s.height);
 }
@@ -165,6 +166,7 @@ static void pads_sync(void)
     NSString *data = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
     setenv("TL_NO_XMEM", "1", 1);                           /* never ask for executable memory */
     setenv("TL_UE4_NO_VULKAN", "1", 1);
+    if (NSProcessInfo.processInfo.isiOSAppOnMac) setenv("TL_UE4_FULL_RES", "1", 1);
     g_view = self;
     husk_ue4_set_auth_handler(show_login);
     husk_ue4_set_text_handler(show_text);
@@ -211,18 +213,51 @@ static void pads_sync(void)
 - (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:t phase:2]; }
 @end
 
+/* The Mac's screen, less the strip beside its camera, and its pixels per point: an iPhone app there is told of an iPhone's. */
+static CGRect mac_screen(CGFloat *scale)
+{
+    id screen = [NSClassFromString(@"NSScreen") valueForKey:@"mainScreen"];
+    CGRect r = CGRectZero; UIEdgeInsets e = UIEdgeInsetsZero;           /* laid out as NSEdgeInsets is */
+    if (screen) {
+        [[screen valueForKey:@"frame"] getValue:&r size:sizeof(r)];
+        [[screen valueForKey:@"safeAreaInsets"] getValue:&e size:sizeof(e)];
+        *scale = [[screen valueForKey:@"backingScaleFactor"] doubleValue];
+    }
+    if (r.size.width <= r.size.height || *scale < 1) { r = UIScreen.mainScreen.bounds; *scale = UIScreen.mainScreen.nativeScale; e = UIEdgeInsetsZero; }
+    return CGRectMake(0, 0, r.size.width, r.size.height - e.top);
+}
+
 @interface GameController : UIViewController
 @end
-@implementation GameController
+@implementation GameController { GameView *_game; }
 - (void)loadView
 {
-    GameView *v = [GameView new];
-    v.multipleTouchEnabled = YES;
-    v.backgroundColor = UIColor.blackColor;
-    v.contentScaleFactor = UIScreen.mainScreen.nativeScale;
-    self.view = v;
+    _game = [GameView new];
+    _game.multipleTouchEnabled = YES;
+    _game.backgroundColor = UIColor.blackColor;
+    _game.contentScaleFactor = UIScreen.mainScreen.nativeScale;
+    _game.layer.opaque = YES;                               /* the game leaves its 3D picture at alpha 0, which would show as black */
+    self.view = _game;
+    if (!NSProcessInfo.processInfo.isiOSAppOnMac) return;
+    /* On a Mac the game is drawn for the whole screen, and that picture is fitted to the window, whatever its size. */
+    CGFloat k = 0;
+    _game.bounds = mac_screen(&k);
+    _game.contentScaleFactor = k;
+    self.view = [UIView new];
+    self.view.backgroundColor = UIColor.blackColor;
+    [self.view addSubview:_game];
 }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    if (_game == self.view) return;
+    CGSize w = self.view.bounds.size, g = _game.bounds.size;
+    CGFloat fit = MIN(w.width / g.width, w.height / g.height);
+    if (fit <= 0) return;
+    _game.transform = CGAffineTransformMakeScale(fit, fit);
+    _game.center = CGPointMake(w.width / 2, w.height / 2);
+}
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return NSProcessInfo.processInfo.isiOSAppOnMac ? UIInterfaceOrientationMaskAll : UIInterfaceOrientationMaskLandscape; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
